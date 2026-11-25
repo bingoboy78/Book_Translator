@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 import time
 from .store import Store,JobLock,now
-from .workflow import ROOT,VERSION,resume_workflow
+from .workflow import ROOT,VERSION,SUPPORTED_VERSIONS,resume_workflow
 from .integrity import verify_output
 from .metrics import TimingSession
 
@@ -44,7 +44,7 @@ def prepare_recheck(parent,*,full=False):
     parent=Path(parent).resolve();root=parent.parent
     with JobLock(root),JobLock(parent/'workflow'),JobLock(parent),Store.open(parent) as s:
         s.validate();w=s.meta('workflow')
-        if not w or w.get('version')!=VERSION or w.get('phase')!='complete':
+        if not w or w.get('version') not in SUPPORTED_VERSIONS or w.get('phase')!='complete':
             raise ValueError('Нужна завершённая автоматическая книга; незавершённую продолжите обычным запуском')
         # A changed reader bookmark is permissible; changed book text/resources aren't.
         verify_output(parent,w['result']['output'],allow_reader_metadata=True)

@@ -49,7 +49,7 @@ def parser():
     p=argparse.ArgumentParser(description='Локальный перевод PDF/EPUB с сохранением прогресса')
     sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('auto-model',help='Определить установленную TranslateGemma без генерации')
-    a=sub.add_parser('workflow',help='Автоматически перевести, проверить, исправить и собрать книгу');a.add_argument('source');a.add_argument('--jobs-root');a.add_argument('--output-dir');a.add_argument('--max-units',type=int,help=argparse.SUPPRESS);a.add_argument('--prepare-only',action='store_true',help='Подготовить и проверить извлечение без перевода')
+    a=sub.add_parser('workflow',help='Автоматически перевести, проверить, исправить и собрать книгу');a.add_argument('source');a.add_argument('--jobs-root');a.add_argument('--output-dir');a.add_argument('--max-units',type=int,help=argparse.SUPPRESS);a.add_argument('--prepare-only',action='store_true',help='Подготовить и проверить извлечение без перевода');a.add_argument('--editorial-all',action='store_true',help='Полная редактура и вычитка каждого фрагмента (медленный режим v1)')
     a=sub.add_parser('workflow-resume',help='Продолжить автоматическую обработку');a.add_argument('job');a.add_argument('--max-units',type=int,help=argparse.SUPPRESS)
     a=sub.add_parser('workflow-recheck',help='Перепроверить замечания готовой книги и собрать новую версию');a.add_argument('job');a.add_argument('--prepare-only',action='store_true',help='Только подготовить отдельное задание без модели')
     a=sub.add_parser('workflow-proofread',help='Финальная вычитка всей готовой книги в отдельном задании');a.add_argument('job');a.add_argument('--prepare-only',action='store_true');a.add_argument('--max-units',type=int,help=argparse.SUPPRESS)
@@ -86,7 +86,7 @@ def main(argv=None):
         if a.command in ('workflow','workflow-resume','workflow-recheck','workflow-proofread'):
             from .workflow import workflow,resume_workflow
             with ProgressReporter() as progress:
-                if a.command=='workflow':result=workflow(a.source,a.jobs_root,a.output_dir,progress=progress,max_units=a.max_units,prepare_only=a.prepare_only)
+                if a.command=='workflow':result=workflow(a.source,a.jobs_root,a.output_dir,progress=progress,max_units=a.max_units,prepare_only=a.prepare_only,mode='full' if a.editorial_all else 'fast')
                 elif a.command=='workflow-recheck':
                     from .recheck import recheck_book
                     result=recheck_book(a.job,progress=progress,prepare_only=a.prepare_only)

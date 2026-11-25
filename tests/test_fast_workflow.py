@@ -140,6 +140,34 @@ class FastWorkflowTests(unittest.TestCase):
         self.assertNotIn('context_only', sent)
         self.assertNotIn('ZXU', sent)
 
+    def test_recheck_and_proofread_support_fast_v2_jobs_and_cli_defaults_to_fast(self):
+        import contextlib, io
+        from booktranslate.cli import main
+        from booktranslate.recheck import recheck_book
+        from booktranslate.proofread import proofread_book
+
+        epub = self.root / 'book.epub'
+        custom_epub(epub, ['Use clustering.'])
+        client = RecordingModel({'Use clustering.': 'Используйте метод группировки.'})
+        with patch('booktranslate.workflow.load_glossary', return_value=[{'source': 'clustering', 'target': 'кластеризация'}]):
+            parent = workflow(epub, self.root / 'jobs', self.root / 'out', client=client, mode='fast')
+
+        rechecked = recheck_book(parent['job'], client=client)
+        self.assertNotEqual(rechecked['job'], parent['job'])
+        self.assertTrue(Path(rechecked['output']).is_file())
+
+        proofed = proofread_book(parent['job'], client=client)
+        self.assertNotEqual(proofed['job'], parent['job'])
+        self.assertTrue(Path(proofed['output']).is_file())
+
+        captured = {}
+        def fake_workflow(source, jobs_root=None, output_dir=None, **kwargs):
+            captured.update(kwargs)
+            return {'job': 'j', 'state': 'prepared', 'output': None}
+        with patch('booktranslate.workflow.workflow', side_effect=fake_workflow), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['workflow', str(epub)]), 0)
+        self.assertEqual(captured.get('mode'), 'fast')
+
 
 if __name__ == '__main__':
     unittest.main()

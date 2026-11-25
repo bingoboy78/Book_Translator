@@ -101,7 +101,7 @@ class TranslationQueue:
                 with ProgressReporter(write=lambda message:self.log(task,message)) as heartbeat:
                     def report(*args):progress(*args);heartbeat(*args)
                     result=(resume_workflow(task['job'],progress=report) if task['job'] else
-                            workflow(task['source'],self.root/'jobs',self.root/'translated',progress=report))
+                            workflow(task['source'],self.root/'jobs',self.root/'translated',progress=report,mode='fast'))
             self.update(task['id'],status='done',job=result.get('job'),result=json.dumps(result,ensure_ascii=False))
             self.log(task,'Обработка завершена. '+json.dumps(result,ensure_ascii=False))
         except Exception as error:
