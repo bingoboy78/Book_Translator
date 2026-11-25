@@ -1,0 +1,9 @@
+﻿.venv/
+__pycache__/
+*.pyc
+tests/.tmp/
+jobs/
+translated/
+logs/
+ui-data/
+benchmark/
