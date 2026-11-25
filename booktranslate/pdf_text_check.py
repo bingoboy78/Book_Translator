@@ -6,7 +6,7 @@ import pymupdf
 def normalized_text(text):
     # U+00AD is a discretionary layout hint, not a word character. ReportLab
     # omits it when a word is rendered without the original source line break.
-    return re.sub(r'\s+','',text.replace('\u00ad',''))
+    return re.sub(r'\s+','',text.replace('\u00ad','').replace('\ufeff',''))
 
 
 class TableTextCheck:
