@@ -16,35 +16,168 @@ def navigation_title(text):
     return text if len(text)<=180 else text[:177].rsplit(' ',1)[0]+'…'
 
 
-def figure_regions(page):
-    """Separate graphics, excluding full-page scans and plain table/rule lines."""
+_CAPTION_RE=re.compile(r'(?i)^\s*(?:figure|fig\.?|table|рисунок|рис\.?|таблица)\s+\d')
+
+
+def detect_running_headers_footers(pdf,selected):
+    """Detect repeating page headers/footers and standalone page numbers across >=5 pages."""
+    if len(selected)<5:return {}
+    buckets={}
+    candidates=[]
+    for index in selected:
+        page=pdf[index];h=page.rect.height
+        for block in page.get_text('dict')['blocks']:
+            if block['type']!=0:continue
+            for line in block.get('lines',[]):
+                txt=''.join(s['text'] for s in line['spans']).strip()
+                if not txt or len(txt)>120:continue
+                box=line['bbox']
+                zone='top' if box[1]<h*0.10 else 'bot' if box[3]>h*0.90 else None
+                if not zone:continue
+                norm=re.sub(r'\s+',' ',re.sub(r'\d+','#',txt)).strip()
+                buckets.setdefault((zone,norm),set()).add(index)
+                candidates.append((index,zone,norm,txt,box))
+    threshold=max(3,int(len(selected)*0.08))
+    ignored={}
+    for index,zone,norm,txt,box in candidates:
+        is_page_num=bool(re.fullmatch(r'\d{1,4}',txt)) and (zone=='top' or zone=='bot')
+        if len(buckets.get((zone,norm),()))>=threshold or (is_page_num and len(buckets.get((zone,'#'),()))>=2):
+            ignored.setdefault(index,[]).append(fitz.Rect(box))
+    return ignored
+
+
+def is_diagram_table_false_positive(page,table):
+    """Reject vector diagrams misdetected as tables by PyMuPDF's line detector."""
+    rect=fitz.Rect(table.bbox)
+    drawings=[d for d in page.get_drawings() if fitz.Rect(d['rect']).intersects(rect+(-2,-2,2,2))]
+    has_curves_or_arrows=any(
+        item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3)
+        for d in drawings for item in d['items']
+    )
+    if has_curves_or_arrows:return True
+    # Check for Figure caption immediately below (or above) with no Table caption nearby
+    fig_near=False;tab_near=False
+    for block in page.get_text('dict')['blocks']:
+        if block['type']!=0:continue
+        b=fitz.Rect(block['bbox'])
+        if b.x1<rect.x0-30 or b.x0>rect.x1+30:continue
+        if not (-35<=b.y0-rect.y1<=40 or -35<=rect.y0-b.y1<=35):continue
+        txt=' '.join(''.join(s['text'] for s in l['spans']) for l in block['lines']).strip()
+        if re.match(r'(?i)^(?:figure|fig\.?|рисунок|рис\.?)\s+\d',txt):fig_near=True
+        if re.match(r'(?i)^(?:table|таблица)\s+\d',txt):tab_near=True
+    if fig_near and not tab_near:return True
+    total=sum(len(r.cells) for r in table.rows)
+    empty=sum(1 for r in table.rows for c in r.cells if c is None)
+    if total>=9 and empty>total*0.45 and fig_near:return True
+    return False
+
+
+def callout_boxes(page,exclude_rects=()):
+    """Detect bordered/shaded prose boxes that are callouts rather than diagrams."""
+    pw,ph=page.rect.width,page.rect.height
+    boxes=[]
+    for d in page.get_drawings():
+        r=fitz.Rect(d['rect'])
+        if r.width<pw*0.45 or r.height<28 or r.get_area()>=pw*ph*0.65:continue
+        if any(r.intersects(ex) for ex in exclude_rects):continue
+        has_curve_or_diag=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for item in d['items'])
+        if has_curve_or_diag:continue
+        # Must enclose meaningful prose lines rather than empty grid borders
+        lines_inside=[]
+        for b in page.get_text('dict')['blocks']:
+            if b['type']!=0:continue
+            for l in b['lines']:
+                lb=fitz.Rect(l['bbox'])
+                if r.contains((lb.tl+lb.br)/2):
+                    lines_inside.append(''.join(s['text'] for s in l['spans']).strip())
+        words=sum(len(t.split()) for t in lines_inside)
+        if words>=8 and len(lines_inside)>=2:
+            boxes.append(r)
+    return boxes
+
+
+def figure_regions(page,exclude_rects=(),ignored_rects=()):
+    """Capture complete raster/vector diagrams including internal text labels."""
+    pw,ph=page.rect.width,page.rect.height
+    page_area=page.rect.get_area()
+    text_dict=page.get_text('dict')
     words=page.get_text('words')
-    def region_ok(box):
-        if box.width<=5 or box.height<=5 or box.get_area()>=page.rect.get_area()*.85:return False
-        contained=[w for w in words if fitz.Rect(w[:4]).get_area() and (fitz.Rect(w[:4])&box).get_area()/fitz.Rect(w[:4]).get_area()>.7]
-        # Page/paragraph facsimiles are not individual illustrations.
-        if len(contained)>60:return False
-        if box.get_area()>page.rect.get_area()*.45 and box.height>page.rect.height*.5:return False
-        return True
-    boxes=[(fitz.Rect(i['bbox']),True) for i in page.get_image_info()]
+    # Collect short label lines eligible to be absorbed into diagrams
+    label_lines=[]
+    for b in text_dict['blocks']:
+        if b['type']!=0:continue
+        for l in b['lines']:
+            lb=fitz.Rect(l['bbox'])
+            txt=''.join(s['text'] for s in l['spans']).strip()
+            if not txt:continue
+            if any(lb.intersects(ig) for ig in ignored_rects):continue
+            if _CAPTION_RE.match(txt):continue
+            label_lines.append((lb,txt))
+
+    boxes=[(fitz.Rect(i['bbox']),True,True) for i in page.get_image_info()]
     for drawing in page.get_drawings():
-        colored=drawing.get('fill') is not None and any(c<.9 for c in drawing['fill'])
-        curved=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for item in drawing['items'])
-        rectangle=any(item[0]=='re' and item[1].width>10 and item[1].height>10 for item in drawing['items'])
         box=fitz.Rect(drawing['rect'])
-        if box.get_area()>=page.rect.get_area()*.85:continue
-        boxes.append((box+(-1,-1,1,1),colored or curved or rectangle))
-    boxes=[(b&page.rect,eligible) for b,eligible in boxes if b.get_area()<page.rect.get_area()*.85]
+        if box.get_area()>=page_area*0.85:continue
+        if any((box&ex).get_area()>max(1,box.get_area())*0.5 for ex in exclude_rects):continue
+        colored=drawing.get('fill') is not None and any(c<0.92 for c in drawing['fill'])
+        curved=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for item in drawing['items'])
+        rectangle=any(item[0]=='re' and item[1].width>8 and item[1].height>8 for item in drawing['items'])
+        line_seg=any(item[0]=='l' and (abs(item[1].x-item[2].x)>8 or abs(item[1].y-item[2].y)>8) for item in drawing['items'])
+        boxes.append((box+(-1,-1,1,1),colored or curved or rectangle or line_seg,False))
+    boxes=[(b&page.rect,eligible,is_img) for b,eligible,is_img in boxes if b.get_area()<page_area*0.85]
+    # Merge nearby graphic primitives (14pt bridge handles fragmented diagram shapes around labels)
     merged=[]
-    for box,eligible in boxes:
+    for box,eligible,is_img in boxes:
         changed=True
         while changed:
             changed=False
-            for i,(other,other_eligible) in enumerate(merged):
-                if (box+(-5,-5,5,5)).intersects(other):
-                    merged.pop(i);box|=other;eligible=eligible or other_eligible;changed=True;break
-        merged.append((box,eligible))
-    return [b for b,eligible in merged if eligible and region_ok(b)]
+            for i,(other,o_elig,o_img) in enumerate(merged):
+                if (box+(-14,-14,14,14)).intersects(other):
+                    merged.pop(i);box|=other;eligible=eligible or o_elig;is_img=is_img or o_img;changed=True;break
+        merged.append((box,eligible,is_img))
+
+    # Expand each candidate diagram to include internal/enclosed label lines, then re-merge if bridged
+    expanded=[]
+    for box,eligible,is_img in merged:
+        if not eligible or box.width<=5 or box.height<=5:continue
+        if any((box&ex).get_area()>max(1,box.get_area())*0.6 for ex in exclude_rects):continue
+        # Only absorb labels if this looks like a real figure/diagram (image or multi-primitive / non-trivial geometry)
+        changed=True
+        while changed:
+            changed=False
+            probe=box+(-8,-8,8,8)
+            for lb,txt in label_lines:
+                if box.contains(lb):continue
+                # Absorb short labels or text inside/adjacent to diagram shapes, never full-width prose lines
+                if probe.intersects(lb) and lb.width<pw*0.65 and len(txt.split())<=12:
+                    if not any(lb.intersects(ex) for ex in exclude_rects):
+                        box|=lb;changed=True
+        expanded.append((box&page.rect,is_img))
+
+    final=[]
+    for box,is_img in expanded:
+        changed=True
+        while changed:
+            changed=False
+            for i,(other,o_img) in enumerate(final):
+                if (box+(-8,-8,8,8)).intersects(other):
+                    final.pop(i);box|=other;is_img=is_img or o_img;changed=True;break
+        final.append((box,is_img))
+
+    def region_ok(box,is_img):
+        if box.width<=5 or box.height<=5 or box.get_area()>=page_area*0.85:return False
+        if any((box&ex).get_area()>max(1,box.get_area())*0.5 for ex in exclude_rects):return False
+        if is_img:return True
+        # Count graphic primitives inside this region; single border/rule around long prose is not a diagram
+        prims=[d for d in page.get_drawings() if fitz.Rect(d['rect']).intersects(box) and fitz.Rect(d['rect']).get_area()<page_area*0.85]
+        has_curves=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for d in prims for item in d['items'])
+        contained=[w for w in words if fitz.Rect(w[:4]).get_area() and (fitz.Rect(w[:4])&box).get_area()/fitz.Rect(w[:4]).get_area()>0.7]
+        if not has_curves and len(prims)<=2 and len(contained)>18:return False
+        if len(prims)<2 and not has_curves:return False
+        if box.get_area()>page_area*0.72 and len(contained)>160:return False
+        return True
+
+    return [b for b,is_img in final if region_ok(b,is_img)]
 
 
 def image_pixmap(store,node):

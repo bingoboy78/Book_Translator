@@ -82,3 +82,54 @@ class PDFStructureTests(unittest.TestCase):
             regions=figure_regions(page)
             self.assertEqual(len(regions),1)
             self.assertTrue(regions[0].contains(pymupdf.Rect(40,100,320,160)))
+
+    def test_diagram_absorbs_internal_labels_excludes_caption_and_avoids_false_table(self):
+        path=self.root/'diagram_with_labels.pdf'
+        with pymupdf.open() as pdf:
+            p=pdf.new_page(width=500,height=600)
+            # Diagram boxes + arrows with >60 words inside, mimicking Figure 1.3 / 2.3
+            p.draw_rect((60,80,180,140));p.draw_rect((260,80,380,140))
+            p.draw_line((180,110),(260,110));p.draw_line((254,107),(260,110))
+            p.insert_text((70,112),' '.join(f'NodeA{i}' for i in range(35)),fontsize=7)
+            p.insert_text((270,112),' '.join(f'NodeB{i}' for i in range(35)),fontsize=7)
+            p.insert_text((60,175),'Figure 1.3 Architecture diagram with many internal labels',fontsize=10)
+            p.insert_text((60,210),'Regular body paragraph continues below the diagram.',fontsize=11)
+            pdf.save(path)
+        job=self.root/'diag_job';job.mkdir()
+        doc,blocks=extract_pdf(path,job,Config())
+        by_id={b.id:b.text for b in blocks}
+        figs=[n for n in doc['nodes'] if n['kind']=='image' and n.get('role')=='figure']
+        self.assertEqual(len(figs),1)
+        self.assertNotIn('extraction_text_mismatch',doc['pages'][0]['flags'])
+        self.assertFalse(any('NodeA0' in b.text for b in blocks))
+        self.assertTrue(any(n['kind']=='caption' and 'Figure 1.3' in by_id[n['ids'][0]] for n in doc['nodes']))
+        self.assertTrue(any('Regular body paragraph' in b.text for b in blocks))
+
+    def test_running_headers_and_page_numbers_excluded_and_table_proportions_saved(self):
+        path=self.root/'headers_and_table.pdf'
+        with pymupdf.open() as pdf:
+            for i in range(6):
+                p=pdf.new_page(width=500,height=700)
+                p.insert_text((40,35),f'Chapter 1 Running Header',fontsize=9)
+                p.insert_text((450,670),str(i+1),fontsize=9)
+                p.insert_text((40,120),f'Body text on page {i+1} with enough prose words.',fontsize=11)
+                if i==0:
+                    # 2x2 table with unequal column widths (100pt vs 300pt)
+                    for y in (200,235,270):p.draw_line((40,y),(440,y))
+                    for x in (40,140,440):p.draw_line((x,200),(x,270))
+                    p.insert_text((48,220),'ColA');p.insert_text((150,220),'Wide Description Column')
+                    p.insert_text((48,255),'10');p.insert_text((150,255),'Detailed text entry here')
+            pdf.save(path)
+        job=self.root/'hdr_job';job.mkdir()
+        doc,blocks=extract_pdf(path,job,Config())
+        all_text=' '.join(b.text for b in blocks)
+        self.assertNotIn('Running Header',all_text)
+        tables=[n for n in doc['nodes'] if n['kind']=='table']
+        self.assertEqual(len(tables),1)
+        self.assertEqual(len(tables[0]['col_ratios']),2)
+        self.assertLess(tables[0]['col_ratios'][0],0.35)
+        self.assertGreater(tables[0]['col_ratios'][1],0.65)
+        # Table should not also be duplicated as a figure
+        figs=[n for n in doc['nodes'] if n['kind']=='image' and n.get('role')=='figure']
+        self.assertEqual(len(figs),0)
+        self.assertFalse(any('extraction_text_mismatch' in p['flags'] for p in doc['pages']))

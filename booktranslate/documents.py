@@ -6,10 +6,10 @@ import pymupdf as fitz
 from .model import add_text
 from .epub import extract_epub
 from . import windows_ocr
-from .pdf_structure import BookStyle,figure_regions
-from .pdf_paragraphs import reconstruct,normalize,restore_raw,MONO
+from .pdf_structure import BookStyle,figure_regions,detect_running_headers_footers,is_diagram_table_false_positive,callout_boxes
+from .pdf_paragraphs import reconstruct,normalize,restore_raw,MONO,starts_item
 
-EXTRACTION_REVISION=5
+EXTRACTION_REVISION=6
 
 
 def word_counts(text):
@@ -18,6 +18,44 @@ def word_counts(text):
 
 def content_characters(text):
     return Counter(c for c in text if not c.isspace())
+
+
+def table_geometry(table,data):
+    """Extract proportional column widths and merged cell (colspan) metadata."""
+    xs=sorted({round(c[0],1) for r in table.rows for c in r.cells if c}|{round(c[2],1) for r in table.rows for c in r.cells if c})
+    # Deduplicate near-identical grid lines (within 3pt)
+    grid=[]
+    for x in xs:
+        if not grid or x-grid[-1]>3.0:grid.append(x)
+    ncols=max(1,len(grid)-1)
+    if ncols>=2:
+        widths=[max(8.0,grid[i+1]-grid[i]) for i in range(ncols)]
+    else:
+        ncols=max((len(r) for r in data),default=1)
+        widths=[1.0]*ncols
+    total=sum(widths) or 1.0
+    col_ratios=[round(w/total,4) for w in widths]
+    # Build compressed row cells + colspan list when grid lines reveal merged cells
+    rows_out=[];spans_out=[]
+    for r_idx,row in enumerate(table.rows):
+        row_cells=data[r_idx] if r_idx<len(data) else ['']*len(row.cells)
+        if len(grid)>=3:
+            merged_row=[];row_spans=[];c_idx=0
+            while c_idx<len(row.cells):
+                cell=row.cells[c_idx];val=row_cells[c_idx] if c_idx<len(row_cells) else ''
+                if cell is not None:
+                    # Determine how many grid columns this bbox covers
+                    x0,x1=cell[0],cell[2]
+                    span_cols=sum(1 for i in range(ncols) if (grid[i]+grid[i+1])/2>=x0-2 and (grid[i]+grid[i+1])/2<=x1+2)
+                    span_cols=max(1,span_cols)
+                    merged_row.append(val);row_spans.append(span_cols)
+                    c_idx+=span_cols
+                else:
+                    merged_row.append('');row_spans.append(1);c_idx+=1
+            rows_out.append(merged_row);spans_out.append(row_spans)
+        else:
+            rows_out.append(row_cells);spans_out.append([1]*len(row_cells))
+    return rows_out,col_ratios,spans_out
 
 
 def native_table_cells(page,table,text_dict):
@@ -61,9 +99,10 @@ def extract_pdf(source, job, config, pages=None):
         if not selected or any(p<0 or p>=len(doc) for p in selected): raise ValueError('Page selection outside document')
         toc=doc.get_toc()
         book_style=BookStyle(doc)
+        ignored_headers=detect_running_headers_footers(doc,selected)
         for level,title,pageno in toc:
             if pageno-1 in selected:
-                outlines.append({'level':level,'page':pageno,'ids':add_text(blocks,title,'heading',f'p{pageno}',config)})
+                outlines.append({'level':level,'page':pageno,'ids':add_text(blocks,title,'heading',f'p{pn}' if False else f'p{pageno}',config)})
         for index in selected:
             p=doc[index];pn=index+1;flags=[];preview=f'assets/page-{pn:04}.png'
             p.get_pixmap(dpi=110,alpha=False).save(job/preview)
@@ -114,11 +153,13 @@ def extract_pdf(source, job, config, pages=None):
                 try:
                     for table in p.find_tables().tables:
                         if table.row_count<2 or table.col_count<2: continue
+                        if is_diagram_table_false_positive(p,table): continue
                         table_data=native_table_cells(p,table,text_dict)
                         if table_data is None:
                             flags.append('table_detection_failed')
                             continue
-                        tables.append((fitz.Rect(table.bbox),table_data))
+                        rows_out,col_ratios,spans_out=table_geometry(table,table_data)
+                        tables.append((fitz.Rect(table.bbox),rows_out,col_ratios,spans_out))
                 except Exception: flags.append('table_detection_failed')
             items=[]
             # Preserve graphics as a source-page facsimile, with translated text alongside.
@@ -126,29 +167,41 @@ def extract_pdf(source, job, config, pages=None):
             if images or drawings:
                 flags.append('figure_labels_review' if not tables else 'layout_review')
                 nodes.append({'kind':'image','role':'page_facsimile','asset':preview,'page':pn,'caption':f'Оригинал страницы {pn}: графика и расположение элементов'})
-            # Keep actual raster illustrations separately, never a scan of a whole page.
-            for number,box in enumerate(figure_regions(p)):
+            table_rects=[rect for rect,_,_,_ in tables]
+            page_ignored=ignored_headers.get(index,[])
+            callouts=callout_boxes(p,exclude_rects=table_rects)
+            # Keep actual illustrations separately (excluding accepted tables and callouts), absorbing diagram-internal labels.
+            fig_boxes=figure_regions(p,exclude_rects=table_rects+callouts,ignored_rects=page_ignored)
+            for number,box in enumerate(fig_boxes):
                 asset=f'assets/figure-{pn:04}-{number:03}.png'
                 p.get_pixmap(clip=box,dpi=150,alpha=False).save(job/asset)
                 items.append((box.y0,box.x0,{'kind':'image','role':'figure','asset':asset,'page':pn,'caption':''}))
-            for rect,data in tables:
+            for rect,data,col_ratios,spans_out in tables:
                 cells=[]
                 for row in data:
                     cells.append([add_text(blocks,cell or '', 'table_cell',f'p{pn}',config,section=section) for cell in row])
-                items.append((rect.y0,rect.x0,{'kind':'table','cells':cells,'page':pn}))
+                items.append((rect.y0,rect.x0,{'kind':'table','cells':cells,'col_ratios':col_ratios,'cell_spans':spans_out,'page':pn}))
                 flags.append('table_structure_review')
             sizes=[span['size'] for b in text_dict['blocks'] if b['type']==0 for line in b['lines'] for span in line['spans']]
             base=book_style.body
-            page_text=[]
+            page_text=[];excluded_text=[]
+            def _span_excluded(span_box):
+                c=(span_box.tl+span_box.br)/2
+                if any(c in rect for rect in table_rects):return 'table'
+                if any(c in rect for rect in fig_boxes):return 'figure'
+                if any(c in rect for rect in page_ignored):return 'header'
+                return None
             for block in text_dict['blocks']:
                 if block['type']!=0: continue
-                lines=[];span_sizes=[]
+                lines=[];span_sizes=[];block_spans=[]
                 for line in block['lines']:
                     spans=[]
                     for span in line['spans']:
-                        box=fitz.Rect(span['bbox']);center=(box.tl+box.br)/2
-                        if any(center in rect for rect,_ in tables): continue
-                        spans.append(span['text']);span_sizes.append(span['size'])
+                        box=fitz.Rect(span['bbox']);why=_span_excluded(box)
+                        if why is not None:
+                            if why in ('figure','header') and span['text'].strip():excluded_text.append(span['text'])
+                            continue
+                        spans.append(span['text']);span_sizes.append(span['size']);block_spans.append(span)
                     if spans: lines.append(''.join(spans))
                 if not lines: continue
                 # Do not guess away hyphens or running headers; retain for comparison.
@@ -157,28 +210,38 @@ def extract_pdf(source, job, config, pages=None):
                 page_text.append(text)
                 kind='heading' if span_sizes and max(span_sizes)>base*1.22 and len(text)<250 else 'text'
                 if re.match(r'(?i)^(figure|table)\s+\d',text): kind='caption'
-                # Use accepted spans only: table cells are already represented above.
+                # Use accepted spans only: table cells, diagram labels, and running headers are already handled above.
                 accepted={'lines':[]}
                 for line in block['lines']:
-                    spans=[span for span in line['spans'] if not any((fitz.Rect(span['bbox']).tl+fitz.Rect(span['bbox']).br)/2 in rect for rect,_ in tables)]
+                    spans=[span for span in line['spans'] if _span_excluded(fitz.Rect(span['bbox'])) is None]
                     if spans:accepted['lines'].append(dict(line,spans=spans))
                 for group in book_style.groups(accepted):
-                    value=group['text'];level=group['heading_level'];group_kind='heading' if level else 'caption' if kind=='caption' else 'text'
-                    item={'kind':group_kind,'page':pn,'text':value,'bbox':group['bbox'],'lines':group['source_lines']}
-                    if level:item['heading_level']=level
+                    value=group['text'];level=group['heading_level']
+                    is_cap=bool(re.match(r'(?i)^(?:figure|fig\.?|table|рисунок|рис\.?|таблица)\s+\d',value))
+                    group_kind='caption' if (kind=='caption' or is_cap) else 'heading' if level else 'text'
+                    gbox=fitz.Rect(group['bbox']);g_center=(gbox.tl+gbox.br)/2
+                    in_callout=any(cb.contains(g_center) for cb in callouts)
+                    g_spans=[s for l in accepted['lines'] for s in l['spans'] if gbox.intersects(fitz.Rect(s['bbox']))]
+                    total_chars=sum(max(1,len(s['text'].strip())) for s in g_spans) or 1
+                    italic_chars=sum(len(s['text'].strip()) for s in g_spans if (s.get('flags',0)&2) or 'italic' in s.get('font','').lower() or 'oblique' in s.get('font','').lower())
+                    is_italic=italic_chars>=total_chars*0.85
+                    item={'kind':group_kind,'page':pn,'text':value,'bbox':group['bbox'],'lines':group['source_lines'],
+                          'callout':in_callout,'italic':is_italic,'list_item':starts_item(value)}
+                    if level and group_kind=='heading':item['heading_level']=level
                     items.append((group['bbox'][1],group['bbox'][0],item))
             for ordinal,item in enumerate(reconstruct([item for _,_,item in sorted(items,key=lambda x:(x[0],x[1]))])):
                 if 'text' in item:
                     paragraph_raw=item.pop('text');lines=item.pop('lines');bbox=item.pop('bbox')
+                    in_callout=item.pop('callout',False);is_italic=item.pop('italic',False);is_list=item.pop('list_item',False)
                     literal=any(MONO.search(line.get('font','')) for line in lines)
                     value,edits=normalize(paragraph_raw,literal=literal)
                     restore_raw(value,paragraph_raw,edits)
                     ids=add_text(blocks,value,item['kind'],f'p{pn}',config,preserve_whitespace=literal,section=section,bbox=bbox,context=value[:1600],
                         paragraph_id=f'p{pn}-para{ordinal}',raw_source=paragraph_raw,normalized_source=value,
-                        normalization_edits=edits,source_lines=lines)
+                        normalization_edits=edits,source_lines=lines,callout=in_callout,italic=is_italic,list_item=is_list,mono=literal)
                     item['ids']=ids
                 nodes.append(item)
-            rebuilt=' '.join(page_text)+' '+' '.join(c or '' for _,data in tables for row in data for c in row)
+            rebuilt=' '.join(page_text)+' '+' '.join(c or '' for _,data,_,_ in tables for row in data for c in row)+' '+' '.join(excluded_text)
             if word_counts(raw)-word_counts(rebuilt) or content_characters(raw)-content_characters(rebuilt):
                 flags.append('extraction_text_mismatch')
             # Two parallel text columns can interleave when sorted by y. Explicitly request review.
