@@ -147,3 +147,20 @@ class PDFStructureTests(unittest.TestCase):
         doc,blocks=extract_pdf(path,job,Config())
         self.assertFalse(any('extraction_text_mismatch' in p['flags'] for p in doc['pages']))
         self.assertFalse(any('Fine-tuning' in b.text for b in blocks))
+
+    def test_multi_band_shaded_callout_is_callout_text_not_figure_image(self):
+        path=self.root/'callout_bands.pdf'
+        with pymupdf.open() as pdf:
+            p=pdf.new_page(width=500,height=650)
+            p.draw_rect(pymupdf.Rect(60,80,440,108),color=(0.8,0.8,0.7),fill=(0.93,0.93,0.88))
+            p.draw_rect(pymupdf.Rect(60,108,440,155),color=(0.8,0.8,0.7),fill=(0.95,0.95,0.90))
+            p.insert_text((72,98),'Engineering corner: Advanced techniques',fontsize=10)
+            p.insert_text((72,126),'Here are some advanced techniques to make fine-tuning accurate.',fontsize=10)
+            p.insert_text((72,144),'Second line of the callout box continues here.',fontsize=10)
+            pdf.save(path)
+        job=self.root/'cb_job';job.mkdir()
+        doc,blocks=extract_pdf(path,job,Config())
+        figs=[n for n in doc['nodes'] if n['kind']=='image' and n.get('role')=='figure']
+        self.assertEqual(len(figs),0)
+        self.assertTrue(any(b.meta.get('callout') for b in blocks))
+        self.assertTrue(any('Engineering corner' in b.text for b in blocks))

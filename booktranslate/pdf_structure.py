@@ -73,27 +73,37 @@ def is_diagram_table_false_positive(page,table):
 
 
 def callout_boxes(page,exclude_rects=()):
-    """Detect bordered/shaded prose boxes that are callouts rather than diagrams."""
+    """Detect bordered/shaded prose boxes and multi-band callouts rather than diagrams."""
     pw,ph=page.rect.width,page.rect.height
+    drawings=page.get_drawings()
+    # Drawings that have curves or diagonal lines belong to diagrams, not callout frames.
+    diagram_prims=[fitz.Rect(d['rect']) for d in drawings if any(
+        item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3)
+        for item in d['items'])]
+    text_lines=[]
+    for b in page.get_text('dict')['blocks']:
+        if b['type']!=0:continue
+        for l in b['lines']:
+            lb=fitz.Rect(l['bbox']);txt=''.join(s['text'] for s in l['spans']).strip()
+            if txt:text_lines.append((lb,txt))
     boxes=[]
-    for d in page.get_drawings():
+    for d in drawings:
         r=fitz.Rect(d['rect'])
-        if r.width<pw*0.45 or r.height<28 or r.get_area()>=pw*ph*0.65:continue
+        if r.width<pw*0.42 or r.height<14 or r.get_area()>=pw*ph*0.65:continue
         if any(r.intersects(ex) for ex in exclude_rects):continue
-        has_curve_or_diag=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for item in d['items'])
-        if has_curve_or_diag:continue
-        # Must enclose meaningful prose lines rather than empty grid borders
-        lines_inside=[]
-        for b in page.get_text('dict')['blocks']:
-            if b['type']!=0:continue
-            for l in b['lines']:
-                lb=fitz.Rect(l['bbox'])
-                if r.contains((lb.tl+lb.br)/2):
-                    lines_inside.append(''.join(s['text'] for s in l['spans']).strip())
+        if any(r.intersects(dp) for dp in diagram_prims):continue
+        lines_inside=[txt for lb,txt in text_lines if r.contains((lb.tl+lb.br)/2)]
         words=sum(len(t.split()) for t in lines_inside)
-        if words>=8 and len(lines_inside)>=2:
+        if words>=3 and len(lines_inside)>=1:
             boxes.append(r)
-    return boxes
+    # Merge vertically adjacent/overlapping callout bands of matching width
+    merged=[]
+    for box in sorted(boxes,key=lambda b:(b.y0,b.x0)):
+        if merged and abs(merged[-1].x0-box.x0)<=12 and abs(merged[-1].x1-box.x1)<=12 and box.y0<=merged[-1].y1+8:
+            merged[-1]|=box
+        else:
+            merged.append(box)
+    return merged
 
 
 def figure_regions(page,exclude_rects=(),ignored_rects=()):
@@ -174,6 +184,8 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
         has_fill=any(d.get('fill') is not None and any(c<0.92 for c in d['fill']) for d in prims)
         contained=[w for w in words if fitz.Rect(w[:4]).get_area() and (fitz.Rect(w[:4])&box).get_area()/fitz.Rect(w[:4]).get_area()>0.7]
         if not has_curves and len(prims)<=2 and len(contained)>18:return False
+        if not has_curves and box.width>=pw*0.42 and len(contained)>=3 and len(prims)<=2:return False
+        if box.width<=20 and box.height<=20 and not has_curves and not contained:return False
         if len(prims)<2 and not has_curves and not has_fill:return False
         if box.get_area()>page_area*0.72 and len(contained)>160:return False
         return True
