@@ -100,5 +100,12 @@ class ParagraphTests(unittest.TestCase):
         add_text(blocks,raw,'text','p1',Config(max_chars=100),preserve_whitespace=True)
         self.assertEqual(''.join(b.text for b in blocks),raw)
 
+    def test_numbered_tab_list_with_soft_hyphen_and_lead_font_rejoins(self):
+        left=fragment('4\t Data cleaning—logged consistently by Mix\xad',x=114,y=416,font='Demi',size=10)
+        right=fragment('panel, sparing Stefano messy datasets.',x=126,y=430,block=2,font='Roman',size=10)
+        result=reconstruct([left,right])
+        self.assertEqual(len(result),1)
+        self.assertIn('Mixpanel',normalize(result[0]['text'])[0])
+
 
 if __name__=='__main__':unittest.main()

@@ -186,8 +186,11 @@ def _table_layout(node,width,rows,cellstyle,headerstyle):
         ratios=[max(0.05,float(r))/total for r in col_ratios]
     col_widths=[width*r for r in ratios]
     grid_rows=[];style_cmds=[]
+    narrow=(ncols>=5)
+    c_style=ParagraphStyle('NarrowCell',parent=cellstyle,fontSize=7.6,leading=10.5) if narrow else cellstyle
+    h_style=ParagraphStyle('NarrowHeader',parent=headerstyle,fontSize=7.6,leading=10.5) if narrow else headerstyle
     for r_idx,row in enumerate(raw_rows):
-        st=headerstyle if r_idx==0 else cellstyle
+        st=h_style if r_idx==0 else c_style
         if cell_spans and r_idx<len(cell_spans) and len(cell_spans[r_idx])==len(row):
             expanded=[];col_pos=0
             for c_idx,ids in enumerate(row):
@@ -283,10 +286,11 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
         elif kind=='table':
             cells,col_widths,span_cmds=_table_layout(node,width,rows,cellstyle,headerstyle)
             if cells:
+                pad=4 if len(col_widths)>=5 else 6
                 table=AnchoredTable(cells,colWidths=col_widths,repeatRows=1,splitByRow=1,splitInRow=1)
                 table.setStyle(TableStyle([('GRID',(0,0),(-1,-1),.4,colors.HexColor('#b9c5cf')),
                     ('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e9eff5')),('VALIGN',(0,0),(-1,-1),'TOP'),
-                    ('LEFTPADDING',(0,0),(-1,-1),6),('RIGHTPADDING',(0,0),(-1,-1),6)]+span_cmds))
+                    ('LEFTPADDING',(0,0),(-1,-1),pad),('RIGHTPADDING',(0,0),(-1,-1),pad)]+span_cmds))
                 append_content(table);story.append(Spacer(1,10))
         else:
             text=combined(node['ids'],rows)

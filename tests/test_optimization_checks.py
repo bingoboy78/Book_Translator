@@ -50,3 +50,5 @@ class OptimizationChecks(unittest.TestCase):
         self.assertTrue(term_present('семантический поиск', 'Получение документов с помощью семантического поиска.'))
         sent = 'Это достаточно длинное предложение, которое случайно повторилось в самом конце.'
         self.assertIn('repeated_sentence', assess('Long sentence repeated twice at the end.', sent + ' ' + sent))
+        self.assertNotIn('no_russian', assess('abhj3k', 'abhj3k'))
+        self.assertIn('no_russian', assess('English sentence', 'English sentence'))

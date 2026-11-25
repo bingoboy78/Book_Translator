@@ -140,7 +140,8 @@ def assess(source, translation, terms=()):
     ru=len(re.findall('[А-Яа-яЁё]',prose))
     en=len(re.findall('[A-Za-z]',prose))
     if en>=20 and en>ru: flags.append('mostly_english')
-    if re.search('[A-Za-z]{3}',source_prose) and not ru and not re.fullmatch(r'\s*[A-Z\d\W]+\s*',source_prose):
+    is_alnum_id=bool(re.fullmatch(r'\s*(?=[A-Za-z\d_-]*\d)[A-Za-z\d_-]{2,24}\s*',source_prose)) and source_prose.strip()==prose.strip()
+    if re.search('[A-Za-z]{3}',source_prose) and not ru and not re.fullmatch(r'\s*[A-Z\d\W]+\s*',source_prose) and not is_alnum_id:
         flags.append('no_russian')
     if Counter(URL_RE.findall(source))!=Counter(URL_RE.findall(translation)):flags.append('links_changed')
     if Counter(re.findall(r'\[\d+\]',source)) != Counter(re.findall(r'\[\d+\]',translation)):

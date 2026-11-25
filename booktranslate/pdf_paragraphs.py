@@ -2,7 +2,7 @@
 from copy import deepcopy
 import re
 
-BULLET=re.compile(r'^\s*(?:[-¡•●▪◦–—]|(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]|\([A-Za-z0-9]+\))\s+')
+BULLET=re.compile(r'^\s*(?:[-¡•●▪◦–—]|(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s+|\d+\t\s*|\([A-Za-z0-9]+\)\s+)')
 MONO=re.compile(r'courier|mono|consolas|code',re.I)
 
 
@@ -21,13 +21,14 @@ def can_join(left,right):
     a,b=left['lines'][-1],right['lines'][0]
     if starts_item(b['text']) or any(MONO.search(line.get('font','')) for line in (a,b)):return False
     if any('http://' in p['text'].lower() or 'https://' in p['text'].lower() for p in (left,right)):return False
-    if a.get('font')!=b.get('font') or abs(a.get('size',10)-b.get('size',10))>.4:return False
     box,nextbox=a['bbox'],b['bbox'];height=max(1,box[3]-box[1],nextbox[3]-nextbox[1])
-    if not -.1*height<=nextbox[1]-box[3]<=.48*height:return False
-    anchor=left['lines'][0]['bbox'][0]
-    if not (abs(nextbox[0]-anchor)<=3 or starts_item(left['text']) and 0<=nextbox[0]-anchor<=22):return False
     before,after=a['text'].rstrip(),b['text'].lstrip()
     if not before or not after or box[2]-box[0]<80:return False
+    soft_wrap=before.endswith('\u00ad') and after[0].islower()
+    if (a.get('font')!=b.get('font') and not soft_wrap) or abs(a.get('size',10)-b.get('size',10))>.4:return False
+    if not -.1*height<=nextbox[1]-box[3]<=.48*height:return False
+    anchor=left['lines'][0]['bbox'][0]
+    if not (abs(nextbox[0]-anchor)<=3 or (starts_item(left['text']) or soft_wrap) and 0<=nextbox[0]-anchor<=22):return False
     # Across native blocks require clear continuation; never guess new sentences.
     return not re.search(r'[.!?;:]\s*$',before) and (after[0].islower() or before.endswith(('\u00ad','-')))
 

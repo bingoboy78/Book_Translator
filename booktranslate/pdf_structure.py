@@ -32,12 +32,12 @@ def detect_running_headers_footers(pdf,selected):
                 txt=''.join(s['text'] for s in line['spans']).strip()
                 if not txt or len(txt)>120:continue
                 box=line['bbox']
-                zone='top' if box[1]<h*0.10 else 'bot' if box[3]>h*0.90 else None
+                zone='top' if box[1]<h*0.075 else 'bot' if box[3]>h*0.925 else None
                 if not zone:continue
                 norm=re.sub(r'\s+',' ',re.sub(r'\d+','#',txt)).strip()
                 buckets.setdefault((zone,norm),set()).add(index)
                 candidates.append((index,zone,norm,txt,box))
-    threshold=max(3,int(len(selected)*0.08))
+    threshold=3
     ignored={}
     for index,zone,norm,txt,box in candidates:
         is_page_num=bool(re.fullmatch(r'\d{1,4}',txt)) and (zone=='top' or zone=='bot')
