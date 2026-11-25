@@ -40,3 +40,13 @@ class OptimizationChecks(unittest.TestCase):
                 self.assertEqual(result['b']['flags'],[])
                 self.assertTrue(all('WHERE id IN' in q for q in statements if q.startswith('SELECT')))
                 with self.assertRaises(KeyError):s.rows_for(['missing'])
+
+    def test_split_flags_treats_glossary_as_soft_and_catches_final_repeated_sentence(self):
+        from booktranslate.quality import split_flags, term_present
+        critical, soft = split_flags(['glossary:prompt engineering', 'too_long', 'numbers_changed', 'repeated_sentence'])
+        self.assertEqual(critical, ['numbers_changed', 'repeated_sentence'])
+        self.assertEqual(soft, ['glossary:prompt engineering', 'too_long'])
+        self.assertTrue(term_present('проектирование запросов к модели', 'Основы проектирования запросов к модели.'))
+        self.assertTrue(term_present('семантический поиск', 'Получение документов с помощью семантического поиска.'))
+        sent = 'Это достаточно длинное предложение, которое случайно повторилось в самом конце.'
+        self.assertIn('repeated_sentence', assess('Long sentence repeated twice at the end.', sent + ' ' + sent))

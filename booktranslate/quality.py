@@ -78,6 +78,27 @@ def numbers(text,language='en'):
     return result
 
 
+SOFT_PREFIXES=('glossary:',)
+SOFT_FLAGS=frozenset({'too_long','glossary_retry_review','glossary_omitted_on_plain_recovery'})
+CRITICAL_FLAGS=frozenset({
+    'empty','numbers_changed','links_changed','reference_markers_changed',
+    'editor_comment','no_russian','mostly_english','repeated_sentence',
+    'repeated_fragment','too_short','untranslated_source',
+})
+
+
+def is_critical_flag(flag):
+    if flag in SOFT_FLAGS or any(flag.startswith(p) for p in SOFT_PREFIXES):
+        return False
+    return True
+
+
+def split_flags(flags):
+    critical=[f for f in flags if is_critical_flag(f)]
+    soft=[f for f in flags if not is_critical_flag(f)]
+    return critical,soft
+
+
 def repeated_fragments(parts,texts):
     """Soft warning for near-duplicated output allocated to distinct source slots."""
     tokens=lambda s:re.findall(r'\w+',s.casefold())
@@ -124,7 +145,7 @@ def assess(source, translation, terms=()):
     if Counter(URL_RE.findall(source))!=Counter(URL_RE.findall(translation)):flags.append('links_changed')
     if Counter(re.findall(r'\[\d+\]',source)) != Counter(re.findall(r'\[\d+\]',translation)):
         flags.append('reference_markers_changed')
-    sentences=[s.strip().casefold() for s in re.split(r'[.!?]\s+',translation) if len(s.strip())>40]
+    sentences=[s.strip().rstrip('.!?…').casefold() for s in re.split(r'[.!?]+\s+',translation) if len(s.strip().rstrip('.!?…'))>40]
     if any(n>1 for n in Counter(sentences).values()): flags.append('repeated_sentence')
     for e in terms:
         if not any(term_present(v,translation) for v in [e['target']]+e.get('variants',[])):
@@ -155,8 +176,27 @@ _FAMILIES+=_EXTRA_FAMILIES
 _FORM={word.replace('ё','е'):('ru-form',i) for i,family in enumerate(_FAMILIES) for word in family.split()}
 
 
+# Conservative Russian inflectional case-ending normalization for words absent from _FORM.
+_RU_CASE_ENDINGS=(
+    'ями','ами','ого','его','ому','ему','ыми','ими','иям','иях','ием','ией',
+    'ой','ей','ою','ею','ую','юю','ым','им','ом','ем','ых','их','ах','ях',
+    'ам','ям','ов','ев','ий','ия','ие','ию','ья','ье','ью','ы','и','а','я','у','ю','е','о','ь'
+)
+
+
+def _normalize_term_token(word):
+    if word in _FORM:
+        return _FORM[word]
+    if re.fullmatch(r'[а-я]{5,}',word):
+        for ending in _RU_CASE_ENDINGS:
+            if word.endswith(ending) and len(word)-len(ending)>=4:
+                return ('ru-stem',word[:-len(ending)])
+        return ('ru-stem',word)
+    return word
+
+
 def term_present(term,text):
     tokens=lambda value:re.findall(r'[\w]+|[^\w\s]',value.casefold().replace('ё','е'))
-    needle=[_FORM.get(w,w) for w in tokens(term)]
-    haystack=[_FORM.get(w,w) for w in tokens(text)]
+    needle=[_normalize_term_token(w) for w in tokens(term)]
+    haystack=[_normalize_term_token(w) for w in tokens(text)]
     return bool(needle) and any(haystack[i:i+len(needle)]==needle for i in range(len(haystack)-len(needle)+1))

@@ -1,11 +1,12 @@
 """Bounded native retranslation; numbers and references must survive, never guessed."""
 import re
 import uuid
-from .quality import assess,NUMBER_PATTERN
+from .quality import assess,NUMBER_PATTERN,CRITICAL_FLAGS
 
 
 PROTECTED=re.compile(r'https?://[^\s<>]+|\[\d+\]|'+NUMBER_PATTERN,re.I)
 HARD={'empty','numbers_changed','links_changed','reference_markers_changed','editor_comment'}
+CRITICAL=CRITICAL_FLAGS
 
 
 def protect(source):
