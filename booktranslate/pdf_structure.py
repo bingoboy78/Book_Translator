@@ -171,9 +171,10 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
         # Count graphic primitives inside this region; single border/rule around long prose is not a diagram
         prims=[d for d in page.get_drawings() if fitz.Rect(d['rect']).intersects(box) and fitz.Rect(d['rect']).get_area()<page_area*0.85]
         has_curves=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for d in prims for item in d['items'])
+        has_fill=any(d.get('fill') is not None and any(c<0.92 for c in d['fill']) for d in prims)
         contained=[w for w in words if fitz.Rect(w[:4]).get_area() and (fitz.Rect(w[:4])&box).get_area()/fitz.Rect(w[:4]).get_area()>0.7]
         if not has_curves and len(prims)<=2 and len(contained)>18:return False
-        if len(prims)<2 and not has_curves:return False
+        if len(prims)<2 and not has_curves and not has_fill:return False
         if box.get_area()>page_area*0.72 and len(contained)>160:return False
         return True
 

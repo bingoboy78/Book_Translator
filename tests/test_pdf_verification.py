@@ -76,4 +76,32 @@ class PdfVerificationTests(unittest.TestCase):
             pdf.save(damaged)
         with self.assertRaisesRegex(ValueError,'PDF text missing'):verify_output(job,damaged)
 
+    def test_proportional_merged_table_and_rich_styles_pass_verification(self):
+        from booktranslate.model import Block
+        temp=tempfile.TemporaryDirectory(dir=HERE);self.addCleanup(temp.cleanup)
+        root=Path(temp.name);source=root/'source.pdf';make_pdf(source);job=root/'job';prepare(source,job)
+        with Store.open(job) as s:
+            doc=s.meta('document')
+            for r in s.rows():s.save_result(r['id'],'Перевод '+r['source'],[],{})
+            # Upgrade table node to unequal proportions + merged header row, and style blocks
+            table=next(n for n in doc['nodes'] if n['kind']=='table')
+            table['col_ratios']=[0.2,0.4,0.4]
+            table['cell_spans']=[[1,2],[1,1,1]]
+            r0,r1=table['cells'][0],table['cells'][1]
+            # Keep exact existing block IDs mapped cleanly across rows
+            b_ids=[bid for row in table['cells'] for cell in row for bid in cell]
+            table['cells']=[[b_ids[:1],b_ids[1:2]],[b_ids[2:3],b_ids[3:4],[]]]
+            # Mark first text block italic to verify real Oblique font embedding
+            for n in doc['nodes']:
+                if n['kind']=='text' and n.get('ids'):
+                    with s.db:
+                        s.db.execute("UPDATE blocks SET meta=json_set(meta,'$.italic',1) WHERE id=?",(n['ids'][0],))
+                    break
+            with s.db:s.set_meta('document',doc)
+        out=root/'styled.pdf';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['source_assets_verified'])
+        with pymupdf.open(out) as pdf:
+            fonts={f[3] for p in pdf for f in p.get_fonts()}
+            self.assertTrue(any('Oblique' in f for f in fonts),fonts)
+
 if __name__=='__main__':unittest.main()

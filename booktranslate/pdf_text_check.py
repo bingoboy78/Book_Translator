@@ -13,8 +13,9 @@ class TableTextCheck:
     def __init__(self,pdf):
         self.pdf=pdf;self.spans=None;self.columns={}
 
-    def column_pages(self,count,column):
-        key=(count,column)
+    def column_pages(self,count,column,col_ratios=None,col_span=1):
+        ratios=tuple(col_ratios) if col_ratios else None
+        key=(count,column,ratios,col_span)
         if key in self.columns:return self.columns[key]
         if self.spans is None:
             self.spans=[]
@@ -24,19 +25,24 @@ class TableTextCheck:
                     for line in block.get('lines',[]) for s in line['spans']
                     if s['bbox'][3]<=page.rect.height-38])
         pages=[]
+        if ratios and len(ratios)==count and sum(ratios)>0:
+            total=sum(max(0.05,float(r)) for r in ratios)
+            norm_ratios=[max(0.05,float(r))/total for r in ratios]
+        else:
+            norm_ratios=[1.0/count]*count
         for page,spans in zip(self.pdf,self.spans):
-            # build_pdf reserves44pt side margins and uses equal-width columns.
-            # Restrict to this physical column; never borrow words from another.
-            width=(page.rect.width-88)/count
-            left=44+column*width;right=left+width
+            # build_pdf reserves 44pt side margins; restrict to the exact physical column span.
+            total_w=page.rect.width-88
+            left=44+sum(norm_ratios[:column])*total_w
+            right=44+sum(norm_ratios[:column+max(1,col_span)])*total_w
             pages.append(''.join(text for box,text in spans if box[0]>=left-1 and box[2]<=right+1))
         self.columns[key]=pages
         return pages
 
-    def contains(self,text,count,column,header):
+    def contains(self,text,count,column,header,col_ratios=None,col_span=1):
         wanted=normalized_text(text);header=normalized_text(header)
         if not wanted:return True
-        pages=self.column_pages(count,column)
+        pages=self.column_pages(count,column,col_ratios=col_ratios,col_span=col_span)
         for index,page in enumerate(pages):
             start=0
             # A fragment at the bottom of a page may be shorter than a search

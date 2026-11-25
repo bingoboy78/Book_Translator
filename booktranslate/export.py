@@ -156,18 +156,73 @@ def safe_url(url):
     return urlsplit(url).scheme.lower() in ('https','http','mailto')
 
 
-def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
-    for name,file in [('Book','DejaVuSans.ttf'),('BookBold','DejaVuSans-Bold.ttf')]:
+def _register_fonts():
+    for name,file in [('Book','DejaVuSans.ttf'),('BookBold','DejaVuSans-Bold.ttf'),
+                      ('BookItalic','DejaVuSans-Oblique.ttf'),('BookBoldItalic','DejaVuSans-BoldOblique.ttf')]:
         font=FONT_DIR/file
         if not font.is_file():raise FileNotFoundError('Required font missing: '+str(font))
         pdfmetrics.registerFont(TTFont(name,str(font)))
-    pdfmetrics.registerFontFamily('Book',normal='Book',bold='BookBold',italic='Book',boldItalic='BookBold')
-    body=ParagraphStyle('Body',fontName='Book',fontSize=10,leading=14,spaceAfter=7,splitLongWords=True)
-    heading=ParagraphStyle('Heading',parent=body,fontName='BookBold',fontSize=15,leading=20,spaceBefore=12,spaceAfter=10)
-    subheading=ParagraphStyle('Subheading',parent=heading,fontSize=12,leading=16,spaceBefore=10)
+    pdfmetrics.registerFontFamily('Book',normal='Book',bold='BookBold',italic='BookItalic',boldItalic='BookBoldItalic')
+    mono_candidates=[FONT_DIR/'DejaVuSansMono.ttf',Path('C:/Windows/Fonts/consola.ttf')]
+    mono_font='Book'
+    for candidate in mono_candidates:
+        if candidate.is_file():
+            pdfmetrics.registerFont(TTFont('BookMono',str(candidate)))
+            mono_font='BookMono'
+            break
+    return mono_font
+
+
+def _table_layout(node,width,rows,cellstyle,headerstyle):
+    col_ratios=node.get('col_ratios')
+    cell_spans=node.get('cell_spans')
+    raw_rows=node['cells']
+    if not raw_rows:return [],[],[]
+    ncols=len(col_ratios) if col_ratios else max(len(r) for r in raw_rows)
+    if not col_ratios or len(col_ratios)!=ncols or sum(col_ratios)<=0:
+        ratios=[1.0/ncols]*ncols
+    else:
+        total=sum(max(0.05,float(r)) for r in col_ratios)
+        ratios=[max(0.05,float(r))/total for r in col_ratios]
+    col_widths=[width*r for r in ratios]
+    grid_rows=[];style_cmds=[]
+    for r_idx,row in enumerate(raw_rows):
+        st=headerstyle if r_idx==0 else cellstyle
+        if cell_spans and r_idx<len(cell_spans) and len(cell_spans[r_idx])==len(row):
+            expanded=[];col_pos=0
+            for c_idx,ids in enumerate(row):
+                span=max(1,int(cell_spans[r_idx][c_idx]))
+                if col_pos>=ncols:break
+                span=min(span,ncols-col_pos)
+                expanded.append(AnchoredParagraph(escape(combined(ids,rows)).replace('\n','<br/>'),st))
+                for _ in range(span-1):expanded.append('')
+                if span>1:style_cmds.append(('SPAN',(col_pos,r_idx),(col_pos+span-1,r_idx)))
+                col_pos+=span
+            while len(expanded)<ncols:expanded.append('')
+            grid_rows.append(expanded[:ncols])
+        else:
+            padded=[AnchoredParagraph(escape(combined(ids,rows)).replace('\n','<br/>'),st) for ids in row[:ncols]]
+            while len(padded)<ncols:padded.append('')
+            grid_rows.append(padded)
+    return grid_rows,col_widths,style_cmds
+
+
+def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
+    mono_font=_register_fonts()
+    body=ParagraphStyle('Body',fontName='Book',fontSize=10,leading=14.2,spaceAfter=7,splitLongWords=True)
+    italic_body=ParagraphStyle('ItalicBody',parent=body,fontName='BookItalic')
+    mono_body=ParagraphStyle('MonoBody',parent=body,fontName=mono_font,fontSize=8.8,leading=12.5,
+                             backColor=colors.HexColor('#f4f6f8'),borderPadding=(6,8,6,8),leftIndent=8,rightIndent=8,spaceAfter=8)
+    list_body=ParagraphStyle('ListBody',parent=body,leftIndent=16,firstLineIndent=-8,spaceAfter=5)
+    callout_body=ParagraphStyle('CalloutBody',parent=body,backColor=colors.HexColor('#f2f6fa'),
+                                borderPadding=(7,10,7,10),leftIndent=8,rightIndent=8,spaceBefore=4,spaceAfter=9)
+    heading=ParagraphStyle('Heading',parent=body,fontName='BookBold',fontSize=15,leading=20,spaceBefore=12,spaceAfter=10,textColor=colors.HexColor('#182b3a'))
+    subheading=ParagraphStyle('Subheading',parent=heading,fontSize=12,leading=16,spaceBefore=10,textColor=colors.HexColor('#223a4e'))
     heading.keepWithNext=True;subheading.keepWithNext=True
     small=ParagraphStyle('Small',parent=body,fontSize=8,leading=11)
-    cellstyle=ParagraphStyle('Cell',parent=body,fontSize=8,leading=11,spaceAfter=3)
+    caption_style=ParagraphStyle('Caption',parent=body,fontName='BookItalic',fontSize=8.8,leading=12,textColor=colors.HexColor('#425666'),spaceBefore=2,spaceAfter=10)
+    cellstyle=ParagraphStyle('Cell',parent=body,fontSize=8.2,leading=11.2,spaceAfter=3)
+    headerstyle=ParagraphStyle('CellHeader',parent=cellstyle,fontName='BookBold')
     document=presentation(s,rows) if reader_copy else s.meta('document');story=[];width=A4[0]-88
     para=lambda t,style=body:AnchoredParagraph(escape(t).replace('\n','<br/>'),style)
     story.append(para(document.get('reader_title','Русский перевод') if reader_copy else document['title'],heading))
@@ -187,7 +242,8 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
             flowable.source_pages=tuple(pending_pages);pending_pages.clear()
         story.append(flowable)
         story.extend(pending_links);pending_links.clear()
-    for node in document['nodes']:
+    nodes_list=document['nodes']
+    for idx,node in enumerate(nodes_list):
         kind=node['kind']
         if kind=='page':
             pn=node['page']
@@ -220,15 +276,17 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
                 scale=min(width,box.width*2)/img.imageWidth
             else:scale=min(width/img.imageWidth,550/img.imageHeight)
             img.drawWidth=img.imageWidth*scale;img.drawHeight=img.imageHeight*scale
+            next_node=nodes_list[idx+1] if idx+1<len(nodes_list) else None
+            if next_node and next_node.get('kind')=='caption':img.keepWithNext=True
             append_content(img)
             if node.get('caption'):story.append(para(node['caption'],small))
         elif kind=='table':
-            cells=[[para(combined(ids,rows),cellstyle) for ids in row] for row in node['cells']]
+            cells,col_widths,span_cmds=_table_layout(node,width,rows,cellstyle,headerstyle)
             if cells:
-                table=AnchoredTable(cells,colWidths=[width/len(cells[0])]*len(cells[0]),repeatRows=1,splitByRow=1,splitInRow=1)
+                table=AnchoredTable(cells,colWidths=col_widths,repeatRows=1,splitByRow=1,splitInRow=1)
                 table.setStyle(TableStyle([('GRID',(0,0),(-1,-1),.4,colors.HexColor('#b9c5cf')),
                     ('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e9eff5')),('VALIGN',(0,0),(-1,-1),'TOP'),
-                    ('LEFTPADDING',(0,0),(-1,-1),6),('RIGHTPADDING',(0,0),(-1,-1),6)]))
+                    ('LEFTPADDING',(0,0),(-1,-1),6),('RIGHTPADDING',(0,0),(-1,-1),6)]+span_cmds))
                 append_content(table);story.append(Spacer(1,10))
         else:
             text=combined(node['ids'],rows)
@@ -238,7 +296,16 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
                 p=para(text,body if len(text)>300 else heading if level==1 else subheading);p.bookmark=f'heading-{heading_number}'
                 if node.get('toc_include',True):p.toc_title=node.get('toc_title',navigation_title(text));p.toc_level=level-1
                 append_content(p);heading_number+=1
-            else:append_content(para(text,heading if kind=='heading' else small if kind=='caption' else body))
+            else:
+                meta=rows[node['ids'][0]].get('meta',{}) if node.get('ids') else {}
+                if kind=='heading':st=heading
+                elif kind=='caption':st=caption_style
+                elif meta.get('callout'):st=callout_body
+                elif meta.get('mono'):st=mono_body
+                elif meta.get('list_item'):st=list_body
+                elif meta.get('italic'):st=italic_body
+                else:st=body
+                append_content(para(text,st))
     for page in pending_pages:story.append(SourceAnchor(page))
     story.extend(pending_links)
     # Retain translated source outline titles as clickable references.

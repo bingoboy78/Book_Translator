@@ -72,15 +72,32 @@ def verify_output(job,path,*,allow_reader_metadata=False):
                 formula_ids={bid for n in formulas for bid in n['ids']}
                 missing=[bid for bid,r in rows.items() if bid not in formula_ids and norm(r['translation']) not in text]
                 if missing:
-                    cells={bid:(node,col) for node in layout['nodes'] if node['kind']=='table'
-                           for row in node['cells'] for col,ids in enumerate(row) for bid in ids}
+                    cells={}
+                    for node in layout['nodes']:
+                        if node['kind']!='table':continue
+                        ratios=node.get('col_ratios');spans_grid=node.get('cell_spans')
+                        for r_idx,row in enumerate(node['cells']):
+                            col_pos=0
+                            for c_idx,ids in enumerate(row):
+                                span=int(spans_grid[r_idx][c_idx]) if spans_grid and r_idx<len(spans_grid) and c_idx<len(spans_grid[r_idx]) else 1
+                                for bid in ids:cells[bid]=(node,col_pos,span)
+                                col_pos+=max(1,span)
                     table_text=TableTextCheck(output)
                     unresolved=[]
                     for bid in missing:
                         if bid not in cells:unresolved.append(bid);continue
-                        table,col=cells[bid];count=len(table['cells'][0])
-                        header=combined(table['cells'][0][col],rows)
-                        if not table_text.contains(rows[bid]['translation'],count,col,header):unresolved.append(bid)
+                        table,col,span=cells[bid];ratios=table.get('col_ratios')
+                        count=len(ratios) if ratios else len(table['cells'][0])
+                        # Find header cell at physical column `col` in row 0
+                        header=''
+                        h_pos=0;h_spans=table.get('cell_spans',[[]])[0] if table.get('cell_spans') else []
+                        for hc_idx,h_ids in enumerate(table['cells'][0]):
+                            hs=int(h_spans[hc_idx]) if hc_idx<len(h_spans) else 1
+                            if h_pos<=col<h_pos+hs:
+                                header=combined(h_ids,rows);break
+                            h_pos+=max(1,hs)
+                        if not table_text.contains(rows[bid]['translation'],count,col,header,col_ratios=ratios,col_span=span):
+                            unresolved.append(bid)
                     missing=unresolved
                 if missing:raise ValueError('PDF text missing: '+', '.join(missing[:10]))
                 for asset,digest in (s.meta('workflow_asset_hashes') or {}).items():
