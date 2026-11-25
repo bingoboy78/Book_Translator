@@ -12,7 +12,7 @@ import time
 from .model import Config, atomic_json, sha256
 from .store import Store, JobLock, now
 from .pipeline import prepare
-from .quality import assess, relevant_terms, load_glossary,repeated_fragments
+from .quality import assess, relevant_terms, load_glossary,repeated_fragments,split_flags
 from .translation import Ollama, select_installed_model, TranslationError
 from .units import UnitModel, make_units
 from .epub import parse_xml,local
@@ -24,6 +24,8 @@ from .metrics import TimingSession,timing_summary,volume_summary,summary_lines
 from .documents import EXTRACTION_REVISION
 
 VERSION=1
+FAST_VERSION=2
+SUPPORTED_VERSIONS=(VERSION,FAST_VERSION)
 ROOT=Path(__file__).resolve().parent.parent
 
 
@@ -94,7 +96,17 @@ def book_profile(s):
     return profile
 
 
-def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max_units=None,prepare_only=False):
+def _cache_key(unit,terms):
+    if unit.get('dropcap') or sum(len(p['source']) for p in unit['parts'])>160:
+        return None
+    if all(not re.search('[A-Za-z\u0590-\u05ff]',p['source']) or re.fullmatch(r'https?://\S+',p['source']) for p in unit['parts']):
+        return None
+    return (tuple(p['source'] for p in unit['parts']),tuple((e['source'],e['target']) for e in terms))
+
+
+def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max_units=None,prepare_only=False,*,mode='full'):
+    if mode not in ('full','fast'):raise ValueError('Unsupported workflow mode: '+str(mode))
+    target_version=FAST_VERSION if mode=='fast' else VERSION
     preparation_started=time.perf_counter()
     source=Path(source).resolve()
     if not source.is_file() or source.suffix.lower() not in ('.pdf','.epub'):raise ValueError('Нужна существующая книга PDF или EPUB')
@@ -108,7 +120,7 @@ def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max
             if not (path/'state.sqlite3').is_file():continue
             with Store.open(path) as s:
                 w=s.meta('workflow')
-                compatible=w and w.get('version')==VERSION and s.meta('source_hash')==digest and w['output_dir']==str(output_dir) and s.config.glossary==glossary
+                compatible=w and w.get('version')==target_version and s.meta('source_hash')==digest and w['output_dir']==str(output_dir) and s.config.glossary==glossary
                 if compatible and source.suffix.lower()=='.pdf' and (s.meta('extraction_revision') or 0)<EXTRACTION_REVISION:
                     blocked=any(set(p.get('flags',[]))&{'ocr_required','ocr_unavailable','extraction_text_mismatch'} for p in s.meta('document').get('pages',[]))
                     if blocked and not s.db.execute('SELECT 1 FROM blocks WHERE translation IS NOT NULL LIMIT 1').fetchone():
@@ -127,7 +139,7 @@ def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max
                     CREATE TABLE workflow_events(n INTEGER PRIMARY KEY,unit_id TEXT,phase TEXT,created TEXT,accepted INTEGER,data TEXT);''')
                 with s.db:
                     for u in units:s.db.execute('INSERT INTO workflow_units(id,payload) VALUES(?,?)',(u['id'],json.dumps(u,ensure_ascii=False)))
-                    s.set_meta('workflow',dict(version=VERSION,output_dir=str(output_dir),phase='prepared',images='preserve_original',reviewer='local AI; not human approval',final_review_enabled=True))
+                    s.set_meta('workflow',dict(version=target_version,mode=mode,output_dir=str(output_dir),phase='prepared',images='preserve_original',reviewer='local AI; not human approval',final_review_enabled=(target_version==VERSION)))
                     s.set_meta('book_profile',book_profile(s))
                     s.set_meta('workflow_asset_hashes',{str(p.relative_to(job)):sha256(p) for p in (job/'assets').glob('*') if p.is_file()})
             (job/'workflow').mkdir(exist_ok=True)
@@ -231,9 +243,11 @@ def repair_unit(s,record,client,profile,terms,progress,index,total,finish=False)
                     with s.db:event(s,unit,'repair_review',False,{'reason':str(error),'details':getattr(error,'details',{})})
                 else:
                     candidate,flags,issues=edited,editedflags,notes
-            state='finished' if finish and not flags and not issues else 'queued'
+            fast_mode=(s.meta('workflow') or {}).get('version')==FAST_VERSION
+            blocking=bool(split_flags(flags)[0] or issues) if fast_mode else bool(flags or issues)
+            state='finished' if finish and not blocking else 'queued'
             save_unit(s,unit,candidate,flags,issues,'repair',2 if finish else record['review_pass'],getattr(client,'last_details',None),recovery=(attempt,state))
-            if not flags and not issues:break
+            if not blocking:break
     if not finish:return
     record=s.db.execute('SELECT * FROM workflow_units WHERE id=?',(unit['id'],)).fetchone()
     flags=json.loads(record['flags']);issues=json.loads(record['issues'])
@@ -248,8 +262,10 @@ def repair_unit(s,record,client,profile,terms,progress,index,total,finish=False)
                   'source_fallback',2,{'last_error':queue['last_error']},recovery=(queue['attempts'],'exhausted'))
         if progress:progress('untranslated',index,total,unit['location'])
     else:
+        fast_mode=(s.meta('workflow') or {}).get('version')==FAST_VERSION
+        blocking=bool(split_flags(flags)[0] or issues) if fast_mode else bool(flags or issues)
         with s.db:s.db.execute('UPDATE workflow_recovery SET state=? WHERE unit_id=?',
-                               ('exhausted' if flags or issues else 'finished',unit['id']))
+                               ('exhausted' if blocking else 'finished',unit['id']))
 
 
 def resume_workflow(job,client=None,progress=None,max_units=None):
@@ -265,7 +281,8 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
             with JobLock(job),Store.open(job) as s,TimingSession(job,enabled=s.meta('workflow').get('phase')!='complete') as timing:
                 s.validate();w=s.meta('workflow')
                 check_source_coverage(s.meta('document'))
-                if w['version']!=VERSION:raise ValueError('Unsupported workflow version')
+                if w['version'] not in SUPPORTED_VERSIONS:raise ValueError('Unsupported workflow version')
+                fast_mode=(w['version']==FAST_VERSION)
                 # Additive queue for existing version-1 checkpoints; no source or
                 # translation migration, and no change to completed releases.
                 s.db.execute('''CREATE TABLE IF NOT EXISTS workflow_recovery(
@@ -305,6 +322,17 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                 profile=s.meta('book_profile');brief={k:v for k,v in profile.items() if k not in ('term_candidates','sections')}
                 brief['sections']=profile['sections'][:5]
                 completed=0
+                translation_cache={}
+                if fast_mode:
+                    for rec in s.db.execute('SELECT payload,translated,flags,issues FROM workflow_units WHERE translated=1 ORDER BY id'):
+                        if json.loads(rec['issues']):continue
+                        rec_flags=json.loads(rec['flags'])
+                        if split_flags(rec_flags)[0]:continue
+                        u=json.loads(rec['payload'])
+                        u_terms=relevant_terms(' '.join(p['source'] for p in u['parts']),u['context'],s.config.glossary)
+                        key=_cache_key(u,u_terms)
+                        if key and key not in translation_cache:
+                            translation_cache[key]=([rowmap[p['id']]['translation'] for p in u['parts']],rec_flags)
                 if w.get('final_only') or w.get('phase')=='proofread':
                     return finish_final(job,s,client,brief,progress,timing,max_units)
                 for phase in ('translate','review'):
@@ -330,10 +358,17 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                         if phase=='translate':
                             # Literals never need an inference call.
                             try:
+                                cache_hit=False
                                 if all(not re.search('[A-Za-z\u0590-\u05ff]',p['source']) or re.fullmatch(r'https?://\S+',p['source']) for p in unit['parts']):
                                     texts={p['id']:p['source'] for p in unit['parts']};issues=[]
                                 else:
-                                    texts,issues=client.translate(unit,brief,terms)
+                                    key=_cache_key(unit,terms) if fast_mode else None
+                                    if key and key in translation_cache:
+                                        cached_texts,_=translation_cache[key]
+                                        texts={p['id']:t for p,t in zip(unit['parts'],cached_texts)}
+                                        issues=[];cache_hit=True
+                                    else:
+                                        texts,issues=client.translate(unit,brief,terms)
                                 check_candidate(unit,texts)
                                 flags=flags_for(unit,texts,terms)
                             except (ValueError,TranslationError) as error:
@@ -342,7 +377,14 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                                     s.db.execute('INSERT OR IGNORE INTO workflow_recovery(unit_id,last_error) VALUES(?,?)',(unit['id'],str(error)))
                                 if progress:progress('deferred',index,total,unit['location'])
                             else:
-                                save_unit(s,unit,texts,flags,issues,'translate',generation_details=getattr(client,'last_details',None))
+                                critical_flags,_=split_flags(flags)
+                                pass_done=2 if (fast_mode and not critical_flags and not issues) else 0
+                                gen_details={'cached_duplicate':True} if cache_hit else getattr(client,'last_details',None)
+                                save_unit(s,unit,texts,flags,issues,'translate',pass_number=pass_done,generation_details=gen_details)
+                                if fast_mode and not critical_flags and not issues:
+                                    key=_cache_key(unit,terms)
+                                    if key and key not in translation_cache:
+                                        translation_cache[key]=([texts[p['id']] for p in unit['parts']],flags)
                         else:
                             # Missing translations are repaired AFTER the entire
                             # first pass; failed repair cannot block other units.
@@ -377,7 +419,8 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                                     continue
                                 save_unit(s,unit,candidate,flags,issues,'review',passno,getattr(client,'last_details',None))
                                 texts,oldflags,oldissues=candidate,flags,issues
-                                if not flags and not issues:
+                                done_check=(not split_flags(flags)[0]) if fast_mode else (not flags)
+                                if done_check and not issues:
                                     with s.db:s.db.execute('UPDATE workflow_units SET review_pass=2 WHERE id=?',(unit['id'],))
                                     break
                         completed+=1
@@ -387,7 +430,10 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                 w['phase']='repair'
                 with s.db:s.set_meta('workflow',w)
                 records=s.db.execute('SELECT * FROM workflow_units ORDER BY id').fetchall()
-                pending=[r for r in records if not r['translated'] or json.loads(r['flags']) or json.loads(r['issues'])]
+                if fast_mode:
+                    pending=[r for r in records if not r['translated'] or split_flags(json.loads(r['flags']))[0] or json.loads(r['issues'])]
+                else:
+                    pending=[r for r in records if not r['translated'] or json.loads(r['flags']) or json.loads(r['issues'])]
                 for index,record in enumerate(pending,1):
                     checkpoint=s.db.execute('SELECT state FROM workflow_recovery WHERE unit_id=?',(record['id'],)).fetchone()
                     if checkpoint and checkpoint['state'] in ('finished','exhausted'):continue
