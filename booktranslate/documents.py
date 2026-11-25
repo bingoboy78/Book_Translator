@@ -195,13 +195,16 @@ def extract_pdf(source, job, config, pages=None):
                 if block['type']!=0: continue
                 lines=[];span_sizes=[];block_spans=[]
                 for line in block['lines']:
-                    spans=[]
+                    spans=[];excl_spans=[]
                     for span in line['spans']:
                         box=fitz.Rect(span['bbox']);why=_span_excluded(box)
                         if why is not None:
-                            if why in ('figure','header') and span['text'].strip():excluded_text.append(span['text'])
+                            if why in ('figure','header'):excl_spans.append(span['text'])
                             continue
                         spans.append(span['text']);span_sizes.append(span['size']);block_spans.append(span)
+                    if excl_spans:
+                        excl_line=''.join(excl_spans).strip()
+                        if excl_line:excluded_text.append(excl_line)
                     if spans: lines.append(''.join(spans))
                 if not lines: continue
                 # Do not guess away hyphens or running headers; retain for comparison.

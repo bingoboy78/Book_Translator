@@ -133,3 +133,17 @@ class PDFStructureTests(unittest.TestCase):
         figs=[n for n in doc['nodes'] if n['kind']=='image' and n.get('role')=='figure']
         self.assertEqual(len(figs),0)
         self.assertFalse(any('extraction_text_mismatch' in p['flags'] for p in doc['pages']))
+
+    def test_split_small_cap_spans_in_running_header_do_not_cause_mismatch(self):
+        path=self.root/'smallcaps_header.pdf'
+        with pymupdf.open() as pdf:
+            for i in range(5):
+                p=pdf.new_page(width=500,height=700)
+                p.insert_text((180,32),'C',fontsize=10)
+                p.insert_text((188,32),f'hapter 8 Fine-tuning',fontsize=8)
+                p.insert_text((40,120),f'Body prose on page {i+1} continues cleanly.',fontsize=11)
+            pdf.save(path)
+        job=self.root/'sc_job';job.mkdir()
+        doc,blocks=extract_pdf(path,job,Config())
+        self.assertFalse(any('extraction_text_mismatch' in p['flags'] for p in doc['pages']))
+        self.assertFalse(any('Fine-tuning' in b.text for b in blocks))
