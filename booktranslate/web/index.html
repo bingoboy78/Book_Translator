@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="translator-csrf" content="{{ csrf }}">
+  <title>Переводчик книг</title>
+  <link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top"><a class="brand" href="/" aria-label="Переводчик книг, главная"><span class="mark">К</span><span>Книжная мастерская<small>Локальный переводчик</small></span></a><span class="local"><i></i>На вашем компьютере</span></header>
+    <section class="intro"><p class="eyebrow">EN → RU · PDF / EPUB</p><h1>Книга — на вашем языке.</h1><p>Перевод, исправления и финальная вычитка в одном процессе.<br class="wide"> Иллюстрации, ссылки и структура сохраняются.</p></section>
+    <section class="panel new-book" aria-labelledby="new-title">
+      <div class="panel-heading"><h2 id="new-title">Добавить книгу</h2><span class="pill">Без облачных API</span></div>
+      <form id="start-form">
+        <label for="source-path">Путь к PDF или EPUB</label>
+        <div class="file-row"><input id="source-path" name="path" placeholder="C:\Books\Моя книга.epub" autocomplete="off"><button type="button" id="choose" class="secondary">Выбрать файл</button></div>
+        <input type="file" id="source-file" accept=".pdf,.epub" hidden>
+        <div class="form-bottom"><p id="file-note">Можно вставить полный путь или выбрать файл. Word пока не поддерживается.</p><button id="start" type="submit" class="primary"><span>Начать перевод</span><span aria-hidden="true">↗</span></button></div>
+      </form>
+      <p id="notice" role="status" aria-live="polite" hidden></p>
+      <div class="auto-settings"><span>Модель определяется автоматически</span><span id="glossary-info">Глоссарий: продукт · системный анализ · AI / ML</span></div>
+    </section>
+    <section class="work" aria-labelledby="work-title"><div class="section-heading"><h2 id="work-title">Ваши книги</h2><span id="book-count"></span></div>
+      <p id="connection" class="connection" role="status" hidden></p>
+      <div id="books" aria-live="off"><div class="empty"><span class="empty-icon">↗</span><h3>Начнём с первой книги</h3><p>Добавьте файл выше. Здесь появятся очередь, прогресс и готовые переводы.</p></div></div>
+    </section>
+    <footer><span id="updated">Подключаемся…</span><span>Закрытие вкладки не останавливает перевод. Компьютер и Ollama должны оставаться включёнными.</span></footer>
+  </main>
+</body></html>

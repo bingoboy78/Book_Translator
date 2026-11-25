@@ -1,0 +1,4 @@
+PyMuPDF==1.26.7
+reportlab==4.4.9
+lxml==6.0.2
+Flask==3.1.2
