@@ -38,9 +38,10 @@ def member_path(base, href):
 def extract_epub(source, job, config):
     blocks=[]; nodes=[];flags=[]
     with zipfile.ZipFile(source) as z:
-        names=z.namelist()
-        if len(names)!=len(set(names)) or len(names)>20000 or sum(i.file_size for i in z.infolist())>1024**3:
-            raise ValueError('Duplicate entries or EPUB too large')
+        raw_names=z.namelist()
+        names=list(dict.fromkeys(raw_names))
+        if len(raw_names)>20000 or sum(i.file_size for i in z.infolist())>1024**3:
+            raise ValueError('EPUB too large')
         for name in names: safe_member(name)
         if z.read('mimetype').strip()!=b'application/epub+zip': raise ValueError('Invalid EPUB mimetype')
         container=parse_xml(z.read('META-INF/container.xml'))
@@ -64,16 +65,21 @@ def extract_epub(source, job, config):
                     methods[0] not in {'http://www.idpf.org/2008/embedding','http://ns.adobe.com/pdf/enc#RC'} or
                     member_path('',refs[0]) not in fonts or member_path('',refs[0]) not in names):
                     raise ValueError('EPUB содержит неподдерживаемое шифрование. Нужен источник с доступным текстом.')
-        order=[]
+        spine=[]
         for ref in package.xpath('//*[local-name()="spine"]/*'):
             if ref.get('idref') not in manifest: raise ValueError('Broken EPUB spine')
-            order.append(ref.get('idref'))
-        order += [key for key in manifest if key not in order]
+            spine.append(ref.get('idref'))
+        spine_set=set(spine)
+        order=spine+[key for key in manifest if key not in spine_set]
         members=[]
         for key in order:
             item=manifest[key]
             path=member_path(opf,item.get('href',''))
-            if path not in names: raise ValueError('Missing EPUB resource: '+path)
+            if path not in names:
+                if key in spine_set:
+                    raise ValueError('Missing EPUB resource: '+path)
+                flags.append({'location':path,'code':'missing_manifest_resource'})
+                continue
             if item.get('media-type') in ('application/xhtml+xml','application/x-dtbncx+xml','image/svg+xml'):
                 members.append(path)
         # OPF title/description can also contain reader-visible text.

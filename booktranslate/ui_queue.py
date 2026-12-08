@@ -25,10 +25,13 @@ class ClosingConnection(sqlite3.Connection):
 
 
 class TranslationQueue:
-    def __init__(self,root):
-        self.root=Path(root).resolve();self.data=self.root/'ui-data';self.data.mkdir(exist_ok=True)
+    def __init__(self,root,*,output_dir=None):
+        self.root=Path(root).resolve();self.data=self.root/'ui-data';self.data.mkdir(parents=True,exist_ok=True)
+        self.output_dir=Path(output_dir).resolve() if output_dir else (self.root/'translated').resolve()
+        self.output_dir.mkdir(parents=True,exist_ok=True)
         (self.root/'logs').mkdir(exist_ok=True);(self.root/'jobs').mkdir(exist_ok=True)
-        self.stop=threading.Event();self.thread=None
+        self.stop_event=threading.Event();self.stop=self.stop_event;self.thread=None
+        self._lock=threading.Lock();self._stop_requests={}
         with self.connect() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,kind TEXT,source TEXT,
                 source_hash TEXT,job TEXT,status TEXT,created TEXT,updated TEXT,progress TEXT,
@@ -79,6 +82,48 @@ class TranslationQueue:
         with closing(self.connect()) as db,db:
             db.execute('update tasks set '+','.join(k+'=?' for k in values)+' where id=?',[*values.values(),token])
 
+    def stop_intent(self,token):
+        with self._lock:return self._stop_requests.get(token)
+
+    def is_stopping(self,token):
+        return self.stop_intent(token) is not None
+
+    def _clear_stop(self,token):
+        with self._lock:return self._stop_requests.pop(token,None)
+
+    def request_stop(self,key,*,cancel=False):
+        token=key[5:] if key.startswith('task-') else key
+        with closing(self.connect()) as db,db:
+            task=db.execute("select * from tasks where (id=? or job=?) and status in ('queued','running') order by created desc limit 1",
+                            (token,str((self.root/'jobs'/key).resolve()) if key.startswith('auto-') else '')).fetchone()
+            if task:
+                task=dict(task)
+                if task['status']=='queued':
+                    new_status='cancelled' if cancel else 'paused'
+                    db.execute("update tasks set status=?,updated=? where id=? and status='queued'",(new_status,now(),task['id']))
+                    return {'id':key,'status':new_status,'message':'Задание удалено из очереди.' if cancel else 'Задание приостановлено.'}
+                with self._lock:self._stop_requests[task['id']]='cancel' if cancel else 'pause'
+                if task['job'] and (Path(task['job'])/'workflow').is_dir():
+                    (Path(task['job'])/'workflow'/'stop.request').write_text('1',encoding='utf8')
+                return {'id':key,'status':'stopping','message':'Отменяем после завершения текущего фрагмента…' if cancel else 'Останавливаем после завершения текущего фрагмента…'}
+        if key.startswith('auto-'):
+            job=scoped_job(self.root,self.root/'jobs'/key);view=job_view(self.root,job)
+            if view['status']=='running':
+                (job/'workflow').mkdir(exist_ok=True)
+                (job/'workflow'/'stop.request').write_text('1',encoding='utf8')
+                return {'id':key,'status':'stopping','message':'Отправлен запрос на остановку текущего процесса…'}
+            if cancel and view['status'] in ('paused','error'):
+                from .store import Store
+                with Store.open(job) as s:
+                    w=s.meta('workflow') or {}
+                    w['cancelled']=True
+                    with s.db:s.set_meta('workflow',w)
+                with closing(self.connect()) as db,db:
+                    db.execute("update tasks set status='cancelled',updated=? where job=? and status in ('paused','error')",(now(),str(job)))
+                return {'id':key,'status':'cancelled','message':'Перевод отменён. Сохранённые файлы оставлены на диске.'}
+            raise ValueError('Эту книгу сейчас нельзя остановить или отменить.')
+        raise ValueError('Активная задача не найдена.')
+
     def run_once(self,runner=None):
         if external_busy(self.root):return False
         with closing(self.connect()) as db,db:
@@ -94,17 +139,30 @@ class TranslationQueue:
             with open(task['log'],'a',encoding='utf8') as log:log.write(f'{now()} · {phase}: {index}/{total} · {location}\n')
         try:
             if sha256(task['source'])!=task['source_hash']:raise ValueError('Исходный файл изменился после добавления в очередь. Выберите его заново.')
+            stop_check=lambda:self.stop_intent(task['id']) is not None
             if runner:result=runner(task,progress)
             else:
                 from .workflow import workflow,resume_workflow
                 from .progress import ProgressReporter
                 with ProgressReporter(write=lambda message:self.log(task,message)) as heartbeat:
                     def report(*args):progress(*args);heartbeat(*args)
-                    result=(resume_workflow(task['job'],progress=report) if task['job'] else
-                            workflow(task['source'],self.root/'jobs',self.root/'translated',progress=report,mode='fast'))
-            self.update(task['id'],status='done',job=result.get('job'),result=json.dumps(result,ensure_ascii=False))
-            self.log(task,'Обработка завершена. '+json.dumps(result,ensure_ascii=False))
+                    result=(resume_workflow(task['job'],progress=report,stop_requested=stop_check) if task['job'] else
+                            workflow(task['source'],self.root/'jobs',self.output_dir,progress=report,mode='fast',stop_requested=stop_check))
+            intent=self._clear_stop(task['id'])
+            if isinstance(result,dict) and result.get('state')=='paused':
+                final_status='cancelled' if intent=='cancel' else 'paused'
+                if intent=='cancel' and result.get('job'):
+                    from .store import Store
+                    with Store.open(result['job']) as s:
+                        w=s.meta('workflow') or {};w['cancelled']=True
+                        with s.db:s.set_meta('workflow',w)
+                self.update(task['id'],status=final_status,job=result.get('job'),result=json.dumps(result,ensure_ascii=False))
+                self.log(task,('Перевод отменён пользователем. ' if intent=='cancel' else 'Перевод остановлен пользователем. ')+json.dumps(result,ensure_ascii=False))
+            else:
+                self.update(task['id'],status='done',job=result.get('job'),result=json.dumps(result,ensure_ascii=False))
+                self.log(task,'Обработка завершена. '+json.dumps(result,ensure_ascii=False))
         except Exception as error:
+            self._clear_stop(task['id'])
             self.update(task['id'],status='error',error=str(error));self.log(task,'Ошибка: '+str(error))
         return True
 

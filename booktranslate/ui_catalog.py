@@ -48,6 +48,7 @@ def job_view(root,job):
         if phase=='complete':status='incomplete' if result.get('untranslated_units') else 'warning' if result.get('state')=='requires_review' else 'complete'
         elif active:status='running'
         elif waiting:status='queued'
+        elif w.get('cancelled'):status='cancelled'
         elif w.get('last_error'):status='error'
         else:status='paused'
         units=db.execute('select count(*) from workflow_units').fetchone()[0] if 'workflow_units' in tables else 0

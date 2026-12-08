@@ -30,7 +30,7 @@ def parse_pages(value):
 def config_args(p):
     p.add_argument('--model',default='translategemma:12b')
     p.add_argument('--glossary')
-    p.add_argument('--num-ctx',type=int,default=8192)
+    p.add_argument('--num-ctx',type=int,default=4096)
     p.add_argument('--max-chars',type=int,default=900)
     p.add_argument('--num-predict',type=int,default=2048)
     p.add_argument('--source-lang',choices=['en','he'],default='en')

@@ -13,6 +13,15 @@ class NumericFormatTests(unittest.TestCase):
         from booktranslate.quality import assess
         for source,target in [('5,000','5'),('5.000','5000'),('100%','100'),('5,000 and 5,000','5000')]:
             self.assertIn('numbers_changed',assess(source,target),(source,target))
+
+    def test_ordinals_and_small_integer_words_match_natural_russian(self):
+        from booktranslate.quality import assess
+        for source,target in [
+            ('14th century England.','Англия XIV века.'),
+            ('Top 75th percentile and bottom 25th percentile.','Верхние 75% и нижние 25%.'),
+            ('The 2 Sigma Problem.','Проблема двух сигм.'),
+        ]:
+            self.assertNotIn('numbers_changed',assess(source,target),(source,target))
 from pathlib import Path
 
 try:

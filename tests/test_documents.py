@@ -183,5 +183,52 @@ class DocumentTests(unittest.TestCase):
         doc,_=extract(f,self.job,Config(),pages=[0])
         self.assertEqual(doc['source_pages'],3)
 
+    def test_justified_split_words_join_horizontally_without_joining_columns(self):
+        from booktranslate.pdf_paragraphs import reconstruct
+        words=[
+            {'kind':'text','text':'LangChain','bbox':[77.0,228.0,161.2,245.5],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'LangChain','bbox':[77.0,228.0,161.2,245.5],'font':'DejaVuSans','size':15.0}]},
+            {'kind':'text','text':'provides','bbox':[175.1,228.0,244.0,245.5],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'provides','bbox':[175.1,228.0,244.0,245.5],'font':'DejaVuSans','size':15.0}]},
+            {'kind':'text','text':'multiple','bbox':[258.0,228.0,324.0,245.5],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'multiple','bbox':[258.0,228.0,324.0,245.5],'font':'DejaVuSans','size':15.0}]},
+            {'kind':'text','text':'interfaces.','bbox':[338.0,228.0,420.0,245.5],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'interfaces.','bbox':[338.0,228.0,420.0,245.5],'font':'DejaVuSans','size':15.0}]},
+        ]
+        joined=reconstruct(words)
+        self.assertEqual(len(joined),1)
+        self.assertEqual(joined[0]['text'],'LangChain provides multiple interfaces.')
+        columns=[
+            {'kind':'text','text':'Left col line 1\nLeft col line 2','bbox':[40.0,100.0,240.0,130.0],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'Left col line 1','bbox':[40.0,100.0,240.0,112.0],'font':'DejaVuSans','size':10.0},
+                      {'text':'Left col line 2','bbox':[40.0,118.0,240.0,130.0],'font':'DejaVuSans','size':10.0}]},
+            {'kind':'text','text':'Right col','bbox':[265.0,118.0,350.0,130.0],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'Right col','bbox':[265.0,118.0,350.0,130.0],'font':'DejaVuSans','size':10.0}]},
+        ]
+        separate=reconstruct(columns)
+        self.assertEqual(len(separate),2)
+
+    def test_wide_justified_gap_and_trailing_inline_mono_join(self):
+        from booktranslate.pdf_paragraphs import reconstruct
+        wide=[
+            {'kind':'text','text':'capabilities','bbox':[77.0,90.3,160.0,105.3],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'capabilities','bbox':[77.0,90.3,160.0,105.3],'font':'Georgia','size':15.0}]},
+            {'kind':'text','text':'in','bbox':[185.1,90.3,200.0,105.3],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'in','bbox':[185.1,90.3,200.0,105.3],'font':'Georgia','size':15.0}]},
+            {'kind':'text','text':'complex','bbox':[225.1,90.3,285.0,105.3],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'complex','bbox':[225.1,90.3,285.0,105.3],'font':'Georgia','size':15.0}]},
+        ]
+        self.assertEqual([x['text'] for x in reconstruct(wide)],['capabilities in complex'])
+        inline_code=[
+            {'kind':'text','text':'2. Activate the virtual environment:','bbox':[77.0,624.9,473.0,639.9],'callout':False,'mono':False,'italic':False,
+             'lines':[{'text':'2. Activate the virtual environment:','bbox':[77.0,624.9,473.0,639.9],'font':'Georgia','size':15.0}]},
+            {'kind':'text','text':'source','bbox':[497.4,628.4,540.0,639.6],'callout':False,'mono':True,'italic':False,
+             'lines':[{'text':'source','bbox':[497.4,628.4,540.0,639.6],'font':'Consolas','size':11.2}]},
+        ]
+        merged=reconstruct(inline_code)
+        self.assertEqual(len(merged),1)
+        self.assertEqual(merged[0]['text'],'2. Activate the virtual environment: source')
+        self.assertFalse(merged[0]['mono'])
+
 
 if __name__=='__main__':unittest.main()

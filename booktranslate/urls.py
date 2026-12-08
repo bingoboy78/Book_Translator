@@ -3,20 +3,24 @@ from bisect import bisect_right
 from collections import defaultdict,Counter
 import re,uuid
 
-URL_RE=re.compile(r'https?://[^\s<>"“”«»]+',re.I)
+_ZW=r'[\u200b\u200c\u200d\ufeff\u00ad]*'
+URL_RE=re.compile(rf'(?:https?{_ZW}:{_ZW}/{_ZW}/|mailto:{_ZW})[^\s<>"“”«»]*[^\s<>"“”«».,;:!?)]',re.I)
+EMAIL_RE=re.compile(rf'\b[A-Za-z0-9._%+\u200b\u00ad-]+@[A-Za-z0-9.\u200b\u00ad-]+\.{_ZW}[A-Za-z]{{2,}}\b')
+WWW_RE=re.compile(rf'\bwww\.{_ZW}[A-Za-z0-9.\u200b\u00ad-]+\.{_ZW}[A-Za-z]{{2,}}(?:/[^\s<>"“”«»]*[^\s<>"“”«».,;:!?)])?',re.I)
+PROTECTED_LINK_RE=re.compile(f'{URL_RE.pattern}|{EMAIL_RE.pattern}|{WWW_RE.pattern}',re.I)
 URL_TOKEN_RE=re.compile(r'ZXU[A-F0-9]{8}X\d+UXZ')
 
 
-def without_urls(text):return URL_RE.sub(' ',text)
+def without_urls(text):return PROTECTED_LINK_RE.sub(' ',text)
 
 
-def compact_url(text):return ''.join(c for c in text if not c.isspace() and c!='\u00ad')
+def compact_url(text):return ''.join(c for c in text if not c.isspace() and c not in '\u00ad\u200b\u200c\u200d\ufeff')
 
 
 class URLProtection:
     def __init__(self,source,ranges=()):
         self.source=source
-        spans=sorted([m.span() for m in URL_RE.finditer(source)]+list(ranges))
+        spans=sorted([m.span() for m in PROTECTED_LINK_RE.finditer(source)]+list(ranges))
         merged=[]
         for a,b in spans:
             if not 0<=a<b<=len(source):raise ValueError('Invalid source URL range')
@@ -38,7 +42,7 @@ class URLProtection:
         """
         used=set()
         for token,value in sorted(self.values.items(),key=lambda item:len(item[1]),reverse=True):
-            if URL_RE.match(value) and re.search(r'\s',value) and value in text:
+            if PROTECTED_LINK_RE.match(value) and re.search(r'\s',value) and value in text:
                 text=text.replace(value,token,1);used.add(token)
         available=defaultdict(list)
         for token,value in self.values.items():
@@ -46,9 +50,9 @@ class URLProtection:
         def replace(match):
             tokens=available.get(compact_url(match.group()),[])
             return tokens.pop(0) if tokens else ''
-        text=URL_RE.sub(replace,text)
+        text=PROTECTED_LINK_RE.sub(replace,text)
         for token,value in self.values.items():
-            if not URL_RE.match(value):text=text.replace(value,token,1)
+            if not PROTECTED_LINK_RE.match(value):text=text.replace(value,token,1)
         return text
 
     def restore(self,text):
@@ -57,7 +61,7 @@ class URLProtection:
         for token in URL_TOKEN_RE.findall(text):
             if token not in self.values and token not in self.source:raise ValueError('Unknown protected URL')
         for token,value in self.values.items():text=text.replace(token,value)
-        if Counter(URL_RE.findall(self.source))!=Counter(URL_RE.findall(text)):
+        if Counter(PROTECTED_LINK_RE.findall(self.source))!=Counter(PROTECTED_LINK_RE.findall(text)):
             raise ValueError('Added, missing or changed URL')
         return text
 
@@ -84,7 +88,7 @@ def url_ranges_for_store(store):
     strings=[];starts=[];offset=0
     for row in rows:
         starts.append(offset);strings.append(row['source']);offset+=len(row['source'])+1
-    text=' '.join(strings);positions=[i for i,c in enumerate(text) if not c.isspace() and c!='\u00ad']
+    text=' '.join(strings);positions=[i for i,c in enumerate(text) if not c.isspace() and c not in '\u00ad\u200b\u200c\u200d\ufeff']
     compact=''.join(text[i] for i in positions);ranges=defaultdict(list)
     pattern=re.compile('|'.join(re.escape(u) for u in sorted(known,key=len,reverse=True)),re.I)
     for match in pattern.finditer(compact):

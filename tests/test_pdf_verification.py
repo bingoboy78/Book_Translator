@@ -104,4 +104,61 @@ class PdfVerificationTests(unittest.TestCase):
             fonts={f[3] for p in pdf for f in p.get_fonts()}
             self.assertTrue(any('Oblique' in f for f in fonts),fonts)
 
+    def test_private_use_area_bullets_render_and_verify_cleanly(self):
+        root,job=self.ready()
+        with Store.open(job) as s:
+            rows=s.rows()
+            s.save_result(rows[0]['id'],'\uf0a1Часть 1: основы без пропусков.',[],{})
+            s.save_result(rows[1]['id'],'\uf09a Глава 2: базовый цикл \uf0ae оценка \uf0ae оптимизация.',[],{})
+        out=root/'pua.pdf';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['source_assets_verified'])
+        with pymupdf.open(out) as pdf:
+            rendered=''.join(p.get_text() for p in pdf)
+            self.assertIn('• Часть 1',rendered)
+            self.assertIn('• Глава 2: базовый цикл → оценка → оптимизация.',rendered)
+            self.assertNotIn('\x00',rendered)
+
+    def test_emoji_danda_non_http_uri_and_inline_link_heading_verify_cleanly(self):
+        root,job=self.ready()
+        with Store.open(job) as s:
+            rows=s.rows();doc=s.meta('document')
+            doc['pages'][0]['links'].append({'kind':'uri','uri':'clbr://internal.invalid/book/OEBPS/index.xhtml'})
+            first_node=next(n for n in doc['nodes'] if n['kind']=='text' and n.get('ids'))
+            first_node['kind']='heading';first_node['heading_level']=2;first_node['toc_include']=True
+            h_id=first_node['ids'][0]
+            with s.db:
+                s.set_meta('document',doc)
+                s.db.execute("UPDATE blocks SET meta=json_set(meta,'$.inline_links',json('[{\"id\":0,\"start\":0,\"end\":4,\"uri\":\"https://example.com\"}]')) WHERE id=?",(h_id,))
+            s.save_result(h_id,'• [[l0]]Глава: [[/l0]] Основы.',[],{})
+            s.save_result(rows[1]['id'],'\U0001f4a1 Совет: используйте метод .format()\u0964',[],{})
+        out=root/'clean_unicode.pdf';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['links_and_navigation_verified'])
+        with pymupdf.open(out) as pdf:
+            rendered=''.join(p.get_text() for p in pdf)
+            self.assertIn('★ Совет: используйте метод .format().',rendered)
+            self.assertNotIn('\x00',rendered)
+
+    def test_frontmatter_headings_do_not_split_pages_and_page_links_compact_cleanly(self):
+        temp=tempfile.TemporaryDirectory(dir=HERE);self.addCleanup(temp.cleanup)
+        root=Path(temp.name);source=root/'two.pdf';job=root/'job'
+        with pymupdf.open() as d:
+            p1=d.new_page();p1.insert_text((50,80),'Title Main',fontsize=20);p1.insert_text((50,120),'Author Name',fontsize=20)
+            p2=d.new_page();p2.insert_text((50,80),'Chapter Body Text',fontsize=11)
+            d.save(source)
+        prepare(source,job)
+        with Store.open(job) as s:
+            doc=s.meta('document')
+            for r in s.rows():s.save_result(r['id'],'Перевод '+r['source'],[],{})
+            doc['pages'][0]['links'].extend([{'kind':'page','page':1},{'kind':'page','page':1},{'kind':'page','page':2}])
+            headings=[n for n in doc['nodes'] if n['kind'] in ('text','heading') and n.get('ids')][:2]
+            for h in headings:
+                h['kind']='heading';h['heading_level']=1;h['toc_include']=False
+            with s.db:s.set_meta('document',doc)
+        out=root/'compact_links.pdf';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['links_and_navigation_verified'])
+        with pymupdf.open(out) as pdf:
+            rendered=''.join(p.get_text() for p in pdf)
+            self.assertNotIn('Перейти по ссылке',rendered)
+            self.assertIn('Переходы (стр. оригинала):',rendered)
+
 if __name__=='__main__':unittest.main()

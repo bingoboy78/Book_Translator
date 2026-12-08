@@ -4,6 +4,7 @@ from html import escape
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import zipfile
 from io import BytesIO
@@ -22,8 +23,20 @@ from .model import atomic_json
 from .store import Store, JobLock
 from .pipeline import status
 from .pdf_structure import presentation,LAYOUT_KEYWORD,navigation_title,image_pixmap
+from .pdf_text_check import PUA_SYMBOL_MAP,PUA_SYMBOL_RE
+from .units import INLINE_LINK_PAIR_RE,strip_inline_links
+from .paths import resource_root
 
-FONT_DIR=Path(__file__).resolve().parent.parent/'fonts'
+FONT_DIR=resource_root()/'fonts'
+
+
+def sanitize_pdf_text(text):
+    # Replace Wingdings/Symbol private-use bullets and arrows absent from DejaVuSans.
+    def _sub(m):
+        rep=PUA_SYMBOL_MAP[m.group()]
+        if rep=='•' and m.end()<len(m.string) and not m.string[m.end()].isspace():return '• '
+        return rep
+    return PUA_SYMBOL_RE.sub(_sub,text)
 
 
 def combined(ids, rows):
@@ -33,6 +46,35 @@ def combined(ids, rows):
             raise ValueError('Untranslated or missing block: '+bid)
         parts.append(rows[bid]['translation'])
     return ' '.join(parts)
+
+
+def _render_node_markup(ids,rows,inline_links_enabled=True):
+    """Build ReportLab XML markup for block ids, rendering paired [[lN]] anchors as blue links."""
+    rendered_parts=[];fallback_uris=[]
+    for bid in ids:
+        if bid not in rows or not rows[bid]['translation'] or rows[bid]['status'] in ('pending','error'):
+            raise ValueError('Untranslated or missing block: '+bid)
+        raw=rows[bid]['translation']
+        links=rows[bid].get('meta',{}).get('inline_links',())
+        link_map={str(item['id']):item['uri'] for item in links}
+        if not inline_links_enabled or not link_map:
+            rendered_parts.append(escape(sanitize_pdf_text(strip_inline_links(raw))))
+            continue
+        used_ids=set();chunks=[];pos=0
+        for m in INLINE_LINK_PAIR_RE.finditer(raw):
+            chunks.append(escape(sanitize_pdf_text(strip_inline_links(raw[pos:m.start()]))))
+            lid=m.group(1);inner=sanitize_pdf_text(strip_inline_links(m.group(2)))
+            uri=link_map.get(lid,'')
+            if uri and safe_url(uri) and inner.strip():
+                chunks.append(f'<link href="{escape(uri,quote=True)}" color="#245b8b">{escape(inner)}</link>')
+                used_ids.add(lid)
+            else:
+                chunks.append(escape(inner))
+            pos=m.end()
+        chunks.append(escape(sanitize_pdf_text(strip_inline_links(raw[pos:]))))
+        rendered_parts.append(''.join(chunks))
+        fallback_uris.extend(item['uri'] for item in links if str(item['id']) not in used_ids and safe_url(item['uri']))
+    return ' '.join(rendered_parts).replace('\n','<br/>'),fallback_uris
 
 
 def validate_coverage(document,rows):
@@ -85,7 +127,7 @@ def build_epub(s,dest,rows):
     document=s.meta('document');groups={}
     for node in document['nodes']:groups.setdefault(node['member'],[]).append(node)
     with zipfile.ZipFile(s.job/'source.epub') as source,zipfile.ZipFile(dest,'w') as out:
-        names=source.namelist()
+        names=list(dict.fromkeys(source.namelist()))
         ordered=['mimetype']+[n for n in names if n!='mimetype']
         for name in ordered:
             data=source.read(name)
@@ -115,8 +157,27 @@ def build_epub(s,dest,rows):
 
 
 class BookDoc(SimpleDocTemplate):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._active_notes={};self._next_notes={};self._reserved_h={}
+        self._pass_count=0;self._footnotes_satisfied=True
+
+    def addPageTemplates(self,pageTemplates):
+        for pt in pageTemplates:
+            orig=pt.beforeDrawPage
+            def _before(canv,doc,_orig=orig):
+                _orig(canv,doc)
+                res=doc._reserved_h.get(doc.page,0.0)
+                f=doc.pageTemplate.frames[0]
+                f.y1=doc.bottomMargin+res
+                f.height=max(120.0,doc.height-res)
+            pt.beforeDrawPage=_before
+        super().addPageTemplates(pageTemplates)
+
     def afterFlowable(self,flowable):
         for page in getattr(flowable,'source_pages',()):self.canv.bookmarkPage(f'source-page-{page}')
+        items=getattr(flowable,'footnote_items',None)
+        if items:self._next_notes.setdefault(self.page,[]).extend(items)
         key=getattr(flowable,'bookmark',None)
         if key:
             self.canv.bookmarkPage(key)
@@ -127,7 +188,62 @@ class BookDoc(SimpleDocTemplate):
                 self.canv.addOutlineEntry(title,key,level=level,closed=False)
                 self.notify('TOCEntry',(level,title,self.page,key))
 
-    def beforeDocument(self):self._last_outline_level=-1
+    def beforeDocument(self):
+        self._last_outline_level=-1
+        self._next_notes={}
+
+    def afterPage(self):
+        notes=self._active_notes.get(self.page,())
+        if not notes:return
+        res=self._reserved_h.get(self.page,0.0)
+        x=self.leftMargin+6;avail_w=max(80.0,self.width-12);max_h=max(res,self.height*0.75)
+        wrapped=[(item,item.wrapOn(self.canv,avail_w,max_h)[1]) for item in notes]
+        actual_h=12.0+sum(h+2.0 for _,h in wrapped)
+        draw_h=min(res,actual_h) if res>0 else actual_h
+        top_y=self.bottomMargin+draw_h-4
+        self.canv.saveState()
+        self.canv.setStrokeColor(colors.HexColor('#9aa8b3'));self.canv.setLineWidth(0.6)
+        self.canv.line(x,top_y,x+min(120.0,avail_w*0.3),top_y)
+        y=top_y-5
+        for item,h in wrapped:
+            y-=h
+            item.drawOn(self.canv,x,y)
+            y-=2
+        self.canv.restoreState()
+
+
+class FootnoteMarker(Flowable):
+    def __init__(self,items):
+        super().__init__();self.footnote_items=list(items);self.width=0;self.height=0
+    def draw(self):pass
+
+
+class FootnoteSync(Flowable):
+    def __init__(self,doc):
+        super().__init__();self._doc=doc;self.width=0;self.height=0
+    def draw(self):pass
+    def isIndexing(self):return 1
+    def notify(self,kind,stuff):pass
+    def beforeBuild(self):self._doc._next_notes={}
+    def afterBuild(self):
+        d=self._doc;d._pass_count+=1
+        avail_w=max(80.0,d.width-12);max_res=d.height*0.75
+        next_res={}
+        for pno,items in d._next_notes.items():
+            h=12.0+sum(p.wrap(avail_w,max_res)[1]+2.0 for p in items)
+            next_res[pno]=min(max_res,h)
+        same=(set(d._next_notes)==set(d._active_notes) and
+              all([getattr(x,'_fn_key',id(x)) for x in d._next_notes[k]]==[getattr(x,'_fn_key',id(x)) for x in d._active_notes[k]] for k in d._next_notes))
+        if same and all(d._reserved_h.get(k,0.0)+1.0>=h for k,h in next_res.items()):
+            d._footnotes_satisfied=True;return
+        d._footnotes_satisfied=False;d._active_notes=d._next_notes
+        if d._pass_count>=5:
+            merged=dict(next_res)
+            for k,old_h in d._reserved_h.items():
+                if old_h>merged.get(k,0.0):merged[k]=old_h
+            d._reserved_h=merged
+        else:d._reserved_h=next_res
+    def isSatisfied(self):return self._doc._footnotes_satisfied
 
 
 class SourceAnchor(Flowable):
@@ -189,6 +305,7 @@ def _table_layout(node,width,rows,cellstyle,headerstyle):
     narrow=(ncols>=5)
     c_style=ParagraphStyle('NarrowCell',parent=cellstyle,fontSize=7.6,leading=10.5) if narrow else cellstyle
     h_style=ParagraphStyle('NarrowHeader',parent=headerstyle,fontSize=7.6,leading=10.5) if narrow else headerstyle
+    cell_para=lambda ids,st:AnchoredParagraph(escape(sanitize_pdf_text(strip_inline_links(combined(ids,rows)))).replace('\n','<br/>'),st)
     for r_idx,row in enumerate(raw_rows):
         st=h_style if r_idx==0 else c_style
         if cell_spans and r_idx<len(cell_spans) and len(cell_spans[r_idx])==len(row):
@@ -197,14 +314,14 @@ def _table_layout(node,width,rows,cellstyle,headerstyle):
                 span=max(1,int(cell_spans[r_idx][c_idx]))
                 if col_pos>=ncols:break
                 span=min(span,ncols-col_pos)
-                expanded.append(AnchoredParagraph(escape(combined(ids,rows)).replace('\n','<br/>'),st))
+                expanded.append(cell_para(ids,st))
                 for _ in range(span-1):expanded.append('')
                 if span>1:style_cmds.append(('SPAN',(col_pos,r_idx),(col_pos+span-1,r_idx)))
                 col_pos+=span
             while len(expanded)<ncols:expanded.append('')
             grid_rows.append(expanded[:ncols])
         else:
-            padded=[AnchoredParagraph(escape(combined(ids,rows)).replace('\n','<br/>'),st) for ids in row[:ncols]]
+            padded=[cell_para(ids,st) for ids in row[:ncols]]
             while len(padded)<ncols:padded.append('')
             grid_rows.append(padded)
     return grid_rows,col_widths,style_cmds
@@ -217,17 +334,19 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
     mono_body=ParagraphStyle('MonoBody',parent=body,fontName=mono_font,fontSize=8.8,leading=12.5,
                              backColor=colors.HexColor('#f4f6f8'),borderPadding=(6,8,6,8),leftIndent=8,rightIndent=8,spaceAfter=8)
     list_body=ParagraphStyle('ListBody',parent=body,leftIndent=16,firstLineIndent=-8,spaceAfter=5)
+    indented_body=ParagraphStyle('IndentedBody',parent=body,leftIndent=18,spaceAfter=6)
     callout_body=ParagraphStyle('CalloutBody',parent=body,backColor=colors.HexColor('#f2f6fa'),
                                 borderPadding=(7,10,7,10),leftIndent=8,rightIndent=8,spaceBefore=4,spaceAfter=9)
     heading=ParagraphStyle('Heading',parent=body,fontName='BookBold',fontSize=15,leading=20,spaceBefore=12,spaceAfter=10,textColor=colors.HexColor('#182b3a'))
     subheading=ParagraphStyle('Subheading',parent=heading,fontSize=12,leading=16,spaceBefore=10,textColor=colors.HexColor('#223a4e'))
     heading.keepWithNext=True;subheading.keepWithNext=True
     small=ParagraphStyle('Small',parent=body,fontSize=8,leading=11)
+    footnote_style=ParagraphStyle('Footnote',parent=body,fontSize=8,leading=10.5,spaceAfter=0,textColor=colors.HexColor('#3a4a56'))
     caption_style=ParagraphStyle('Caption',parent=body,fontName='BookItalic',fontSize=8.8,leading=12,textColor=colors.HexColor('#425666'),spaceBefore=2,spaceAfter=10)
     cellstyle=ParagraphStyle('Cell',parent=body,fontSize=8.2,leading=11.2,spaceAfter=3)
     headerstyle=ParagraphStyle('CellHeader',parent=cellstyle,fontName='BookBold')
     document=presentation(s,rows) if reader_copy else s.meta('document');story=[];width=A4[0]-88
-    para=lambda t,style=body:AnchoredParagraph(escape(t).replace('\n','<br/>'),style)
+    para=lambda t,style=body:AnchoredParagraph(escape(sanitize_pdf_text(t)).replace('\n','<br/>'),style)
     story.append(para(document.get('reader_title','Русский перевод') if reader_copy else document['title'],heading))
     if not reader_copy:story.append(para('Русский перевод · '+summary['state']))
     if not reader_copy:
@@ -239,17 +358,36 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
         toc=TableOfContents();toc.levelStyles=[ParagraphStyle(f'TOC{i}',parent=small,leftIndent=i*14,rightIndent=32,firstLineIndent=0,spaceBefore=4) for i in range(4)]
         story.append(toc);story.append(PageBreak())
     page_map={p['page']:p for p in document['pages']}; first=True;heading_number=0
-    pending_pages=[];pending_links=[]
+    pending_pages=[];pending_links=[];pending_fn_links=[]
+    def _add_fn_uri(raw_uri,pn):
+        u=escape(raw_uri,quote=True)
+        p_link=Paragraph(f'<link href="{u}" color="#245b8b">{u}</link>',footnote_style if reader_copy else small)
+        p_link._fn_key=('uri',pn,u)
+        (pending_fn_links if reader_copy else story).append(p_link)
     def append_content(flowable):
         if reader_copy:
             flowable.source_pages=tuple(pending_pages);pending_pages.clear()
         story.append(flowable)
         story.extend(pending_links);pending_links.clear()
-    nodes_list=document['nodes']
+        if pending_fn_links:
+            story.append(FootnoteMarker(pending_fn_links));pending_fn_links.clear()
+    nodes_list=document['nodes'];skip_next=False;cur_page=1;last_break_page=None
+    def _text_style(node):
+        meta=rows[node['ids'][0]].get('meta',{}) if node.get('ids') else {}
+        is_mono=node.get('mono_override',meta.get('mono'))
+        if node['kind']=='heading':return heading
+        if node['kind']=='caption':return caption_style
+        if meta.get('callout'):return callout_body
+        if is_mono:return mono_body
+        if meta.get('list_item'):return list_body
+        if node.get('indented'):return indented_body
+        if meta.get('italic'):return italic_body
+        return body
     for idx,node in enumerate(nodes_list):
+        if skip_next:skip_next=False;continue
         kind=node['kind']
         if kind=='page':
-            pn=node['page']
+            pn=node['page'];cur_page=pn
             if reader_copy:pending_pages.append(pn)
             else:
                 if not first:story.append(PageBreak())
@@ -259,15 +397,23 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
             rec=page_map[pn]
             warnings=[f for f in rec['flags'] if f!='blank_page']
             if warnings and not reader_copy:story.append(para('Проверить: '+', '.join(warnings),small))
+            page_targets=[]
             for link in rec['links']:
-                link_story=pending_links if reader_copy else story
                 if link['kind']=='uri' and safe_url(link['uri']):
-                    u=escape(link['uri'],quote=True)
-                    link_story.append(Paragraph(f'<link href="{u}" color="#245b8b">{u}</link>',small))
+                    if reader_copy and link.get('inline'):continue
+                    _add_fn_uri(link['uri'],pn)
                 elif link['kind']=='page' and link['page'] in page_map:
-                    label='Перейти по ссылке' if reader_copy else f'Ссылка оригинала: страница {link["page"]}'
-                    link_story.append(Paragraph(f'<link href="#source-page-{link["page"]}" color="#245b8b">{label}</link>',small))
+                    if reader_copy:page_targets.append(link['page'])
+                    else:story.append(Paragraph(f'<link href="#source-page-{link["page"]}" color="#245b8b">Ссылка оригинала: страница {link["page"]}</link>',small))
                 elif not reader_copy:story.append(para('Ссылка оригинала: '+str(link),small))
+            if reader_copy and page_targets:
+                unique_targets=list(dict.fromkeys(page_targets))
+                if len(unique_targets)==1:
+                    tp=unique_targets[0]
+                    pending_links.append(Paragraph(f'<link href="#source-page-{tp}" color="#245b8b">Перейти по ссылке</link>',small))
+                else:
+                    refs=', '.join(f'<link href="#source-page-{tp}" color="#245b8b">стр. {tp}</link>' for tp in unique_targets)
+                    pending_links.append(Paragraph(f'Переходы (стр. оригинала): {refs}',footnote_style))
         elif kind in ('image','formula'):
             if kind=='image' and not include_figures:continue
             image_source=BytesIO(image_pixmap(s,node).tobytes('png')) if node.get('source_clip') else str(s.job/node['asset'])
@@ -277,9 +423,25 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
                 # tiny equation to the full page width.
                 box=fitz.Rect(node['source_clip'])
                 scale=min(width,box.width*2)/img.imageWidth
-            else:scale=min(width/img.imageWidth,550/img.imageHeight)
+            else:
+                # Figures are rasterized at node['dpi'] (default 150 DPI); never upscale beyond original PDF size.
+                fig_dpi=node.get('dpi',150) or 150
+                max_pt_scale=(fitz.Rect(node['source_clip']).width/img.imageWidth) if node.get('source_clip') else (72.0/fig_dpi)
+                scale=min(width/img.imageWidth,550/img.imageHeight,max_pt_scale)
             img.drawWidth=img.imageWidth*scale;img.drawHeight=img.imageHeight*scale
             next_node=nodes_list[idx+1] if idx+1<len(nodes_list) else None
+            if kind=='image' and node.get('side_with_next') and next_node and next_node.get('kind')=='text':
+                side_markup,fb_uris=_render_node_markup(next_node['ids'],rows,reader_copy)
+                for u in fb_uris:_add_fn_uri(u,cur_page)
+                p=AnchoredParagraph(side_markup,_text_style(next_node))
+                col0=min(width*0.32,img.drawWidth+12)
+                row_table=AnchoredTable([[img,p]],colWidths=[col0,max(80,width-col0)])
+                row_table.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),
+                    ('LEFTPADDING',(0,0),(-1,-1),0),('RIGHTPADDING',(0,0),(-1,-1),0),
+                    ('TOPPADDING',(0,0),(-1,-1),2),('BOTTOMPADDING',(0,0),(-1,-1),4)]))
+                append_content(row_table);story.append(Spacer(1,6))
+                skip_next=True
+                continue
             if next_node and next_node.get('kind')=='caption':img.keepWithNext=True
             append_content(img)
             if node.get('caption'):story.append(para(node['caption'],small))
@@ -293,25 +455,26 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
                     ('LEFTPADDING',(0,0),(-1,-1),pad),('RIGHTPADDING',(0,0),(-1,-1),pad)]+span_cmds))
                 append_content(table);story.append(Spacer(1,10))
         else:
-            text=combined(node['ids'],rows)
+            text=sanitize_pdf_text(strip_inline_links(combined(node['ids'],rows)))
+            markup,fb_uris=_render_node_markup(node['ids'],rows,reader_copy)
+            for u in fb_uris:_add_fn_uri(u,cur_page)
             if kind=='heading' and reader_copy:
                 level=node.get('heading_level',2)
-                if level==1 and heading_number:story.append(PageBreak())
-                p=para(text,body if len(text)>300 else heading if level==1 else subheading);p.bookmark=f'heading-{heading_number}'
-                if node.get('toc_include',True):p.toc_title=node.get('toc_title',navigation_title(text));p.toc_level=level-1
+                if level==1 and heading_number and node.get('toc_include',True) and last_break_page!=cur_page:
+                    story.append(PageBreak())
+                    last_break_page=cur_page
+                p=AnchoredParagraph(markup,body if len(text)>300 else heading if level==1 else subheading);p.bookmark=f'heading-{heading_number}'
+                if node.get('toc_include',True):p.toc_title=sanitize_pdf_text(node.get('toc_title',navigation_title(text)));p.toc_level=level-1
                 append_content(p);heading_number+=1
+            elif node.get('footnote') and reader_copy:
+                fn_p=AnchoredParagraph(markup,footnote_style)
+                fn_p._fn_key=('fn',tuple(node['ids']))
+                append_content(FootnoteMarker([fn_p]))
             else:
-                meta=rows[node['ids'][0]].get('meta',{}) if node.get('ids') else {}
-                if kind=='heading':st=heading
-                elif kind=='caption':st=caption_style
-                elif meta.get('callout'):st=callout_body
-                elif meta.get('mono'):st=mono_body
-                elif meta.get('list_item'):st=list_body
-                elif meta.get('italic'):st=italic_body
-                else:st=body
-                append_content(para(text,st))
+                append_content(AnchoredParagraph(markup,_text_style(node)))
     for page in pending_pages:story.append(SourceAnchor(page))
     story.extend(pending_links)
+    if pending_fn_links:story.append(FootnoteMarker(pending_fn_links));pending_fn_links.clear()
     # Retain translated source outline titles as clickable references.
     if document.get('outlines') and not reader_copy:
         story.append(PageBreak());story.append(para('Оглавление исходной книги',heading))
@@ -322,7 +485,8 @@ def build_pdf(s,dest,rows,summary,*,reader_copy=True,include_figures=True):
         canvas.saveState();canvas.setFont('Book',8);canvas.drawRightString(A4[0]-44,24,str(doc.page));canvas.restoreState()
     doc=BookDoc(str(dest),pagesize=A4,leftMargin=44,rightMargin=44,topMargin=38,bottomMargin=38,
                 title=document['title'],author='Local Book Translator',keywords=(LAYOUT_KEYWORD+(' reader-no-figures' if not include_figures else '')) if reader_copy else '')
-    doc.multiBuild(story,onFirstPage=footer,onLaterPages=footer)
+    if reader_copy:story.append(FootnoteSync(doc))
+    doc.multiBuild(story,onFirstPage=footer,onLaterPages=footer,maxPasses=20)
     with fitz.open(dest) as check:
         if len(check)==0 or not any(p.get_text().strip() for p in check):raise ValueError('Empty PDF output')
 

@@ -87,3 +87,12 @@ class LauncherTests(unittest.TestCase):
                 result = subprocess.run('cmd.exe /d /c "' + command + '"', input='\n', capture_output=True, encoding='utf-8', errors='replace', timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('INPUT_OK: ' + str(source), result.stdout, result.stdout + result.stderr)
+
+    def test_open_translator_ps1_parses_cleanly_in_windows_powershell(self):
+        root = Path(__file__).resolve().parents[1]
+        script = root / 'Open-Translator.ps1'
+        cmd = ("$err=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('"
+               + str(script).replace("'", "''")
+               + "',[ref]$null,[ref]$err); if($err){ $err | ForEach-Object { Write-Error $_.Message }; exit 1 }")
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-Command', cmd], capture_output=True, encoding='utf8', errors='replace', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

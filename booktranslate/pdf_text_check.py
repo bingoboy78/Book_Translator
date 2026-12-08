@@ -3,10 +3,32 @@ import re
 import pymupdf
 
 
+PUA_SYMBOL_MAP={
+    '\uf09a':'•','\uf0a1':'•','\uf0a7':'•','\uf0b7':'•','\uf0d8':'•','\uf0fc':'•',
+    '\uf0ac':'←','\uf0ad':'↑','\uf0ae':'→','\uf0af':'↓',
+    '\uf0dc':'⇐','\uf0de':'⇒','\uf0df':'⇔',
+    '\U0001f4a1':'★','\U0001f4cc':'•','\U0001f4dd':'✎',
+    '\u2705':'✓','\u274c':'✗','\U0001f680':'→','\u0964':'.',
+}
+PUA_SYMBOL_RE=re.compile('['+''.join(PUA_SYMBOL_MAP)+']')
+
+
 def normalized_text(text):
     # U+00AD is a discretionary layout hint, not a word character. ReportLab
     # omits it when a word is rendered without the original source line break.
-    return re.sub(r'\s+','',text.replace('\u00ad','').replace('\ufeff',''))
+    text=PUA_SYMBOL_RE.sub(lambda m:PUA_SYMBOL_MAP[m.group()],text.replace('\u00ad','').replace('\ufeff','').replace('\ufe0f',''))
+    return re.sub(r'\s+','',text)
+
+
+def footnote_cutoff_y(page):
+    """Return the y-coordinate of the exporter's footnote divider rule, else page.rect.height - 38."""
+    limit=page.rect.height-38
+    for d in page.get_drawings():
+        r=d['rect'];col=d.get('color') or ()
+        if (r.height<1 and 50<=r.width<=130 and abs(r.x0-50)<2 and r.y0>page.rect.height*0.2
+                and len(col)==3 and all(abs(a-b)<0.02 for a,b in zip(col,(0.604,0.659,0.702)))):
+            limit=min(limit,r.y0)
+    return limit
 
 
 class TableTextCheck:
@@ -20,10 +42,11 @@ class TableTextCheck:
         if self.spans is None:
             self.spans=[]
             for page in self.pdf:
+                cutoff=footnote_cutoff_y(page)
                 data=page.get_text('dict',flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
                 self.spans.append([(s['bbox'],normalized_text(s['text'])) for block in data['blocks']
                     for line in block.get('lines',[]) for s in line['spans']
-                    if s['bbox'][3]<=page.rect.height-38])
+                    if s['bbox'][3]<=cutoff])
         pages=[]
         if ratios and len(ratios)==count and sum(ratios)>0:
             total=sum(max(0.05,float(r)) for r in ratios)

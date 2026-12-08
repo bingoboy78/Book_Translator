@@ -163,5 +163,57 @@ class ExportTests(unittest.TestCase):
             self.assertNotIn('critical',''.join(root.itertext()))
             self.assertEqual(len(root.xpath('//comment()')),1)
 
+    def test_epub_with_overwritten_duplicate_opf_uses_latest_and_deduplicates_output(self):
+        import warnings
+        from booktranslate.integrity import verify_output
+        source=self.root/'dup_opf.epub';make_epub(source)
+        with zipfile.ZipFile(source) as z:
+            entries=[(i.filename,z.read(i)) for i in z.infolist()]
+        opf_name,opf_data=next((n,d) for n,d in entries if n.endswith('.opf'))
+        stale_opf=opf_data.replace(b'Sample Book',b'Stale Duplicate Title') if b'Sample Book' in opf_data else opf_data
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore',UserWarning)
+            with zipfile.ZipFile(source,'w') as z:
+                for name,data in entries:
+                    if name==opf_name:z.writestr(name,stale_opf)
+                    z.writestr(name,data)
+        with zipfile.ZipFile(source) as z:
+            self.assertEqual(z.namelist().count(opf_name),2)
+        job=self.root/'dup_job';prepare(source,job,Config())
+        with Store.open(job) as s:
+            for r in s.rows():s.save_result(r['id'],'Переведено',[],{})
+        out=self.root/'dup_out.epub';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['markup_links_preserved'])
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(len(z.namelist()),len(set(z.namelist())))
+            self.assertEqual(z.namelist().count(opf_name),1)
+
+    def test_epub_skips_missing_non_spine_manifest_resource_but_rejects_missing_spine(self):
+        from booktranslate.integrity import verify_output
+        source=self.root/'dangling.epub';make_epub(source)
+        with zipfile.ZipFile(source) as z:
+            entries={i.filename:z.read(i) for i in z.infolist()}
+        opf_name=next(n for n in entries if n.endswith('.opf'))
+        entries[opf_name]=entries[opf_name].replace(
+            b'</manifest>',b'  <item id="dangling_toc" href="toc01.html" media-type="application/xhtml+xml"/>\n</manifest>'
+        )
+        with zipfile.ZipFile(source,'w') as z:
+            for name,data in entries.items():z.writestr(name,data)
+        job=self.root/'dangling_job';prepare(source,job,Config())
+        with Store.open(job) as s:
+            doc=s.meta('document')
+            self.assertTrue(any(f.get('code')=='missing_manifest_resource' and f.get('location','').endswith('toc01.html') for f in doc.get('flags',())))
+            for r in s.rows():s.save_result(r['id'],'Переведено',[],{})
+        out=self.root/'dangling_out.epub';export_job(job,out,allow_review=True)
+        self.assertTrue(verify_output(job,out)['markup_links_preserved'])
+        # Missing file referenced by <spine> must still fail loudly.
+        broken=self.root/'broken_spine.epub'
+        with zipfile.ZipFile(source) as zin,zipfile.ZipFile(broken,'w') as zout:
+            for info in zin.infolist():
+                if not info.filename.endswith('.xhtml') and not info.filename.endswith('.html'):
+                    zout.writestr(info,zin.read(info))
+        with self.assertRaisesRegex(ValueError,'Missing EPUB resource'):
+            prepare(broken,self.root/'broken_job',Config())
+
 
 if __name__=='__main__':unittest.main()

@@ -2,9 +2,11 @@
 import re
 import uuid
 from .quality import assess,NUMBER_PATTERN,CRITICAL_FLAGS
+from .translation import TranslationError
+from .urls import PROTECTED_LINK_RE
 
 
-PROTECTED=re.compile(r'https?://[^\s<>]+|\[\d+\]|'+NUMBER_PATTERN,re.I)
+PROTECTED=re.compile(PROTECTED_LINK_RE.pattern+r'|\[\d+\]|'+NUMBER_PATTERN,re.I)
 HARD={'empty','numbers_changed','links_changed','reference_markers_changed','editor_comment'}
 CRITICAL=CRITICAL_FLAGS
 
@@ -39,6 +41,17 @@ def chunks(source,limit):
     return result
 
 
+def _plain_url_repair(model,part,unit,terms):
+    url_shield=model.url_protection(part,unit)
+    text,details=model.ollama.translate(url_shield.masked,'',terms[:12],max_output=model.output_budget([part]))
+    model.last_details['native_fragments'].append({'id':part['id'],'source':url_shield.masked,'plain_fallback':True,'details':details})
+    if details.get('context_and_glossary_omitted_on_retry'):issues=['glossary_omitted_on_plain_recovery']
+    else:issues=[]
+    text=url_shield.restore(text)
+    if set(assess(part['source'],text))&HARD:raise ValueError('Repair still changes protected content or contains instructions')
+    return text,issues
+
+
 def repair_native(model,unit,terms,problems,attempt):
     # Imports here avoid a circular dependency with UnitModel's public adapter.
     from .units import model_parts,validate_result,InvalidCandidate
@@ -59,6 +72,12 @@ def repair_native(model,unit,terms,problems,attempt):
             text=url_shield.restore(restore(''.join(translated),values))
             if set(assess(source,text))&HARD:raise ValueError('Repair still changes protected content or contains instructions')
         except ValueError as error:
-            raise InvalidCandidate('Invalid protected repair: '+str(error),model.last_details) from error
+            if not values:
+                raise InvalidCandidate('Invalid protected repair: '+str(error),model.last_details) from error
+            try:
+                text,plain_issues=_plain_url_repair(model,part,unit,terms)
+                issues.extend(plain_issues)
+            except (ValueError,TranslationError) as fallback_error:
+                raise InvalidCandidate('Invalid protected repair: '+str(fallback_error),model.last_details) from fallback_error
         answers.append({'id':part['id'],'text':text})
     return validate_result(unit,{'parts':answers,'issues':sorted(set(issues))})

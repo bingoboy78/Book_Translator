@@ -4,7 +4,7 @@ from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
-from .urls import URL_RE,without_urls
+from .urls import URL_RE,PROTECTED_LINK_RE,without_urls
 
 
 def load_glossary(path):
@@ -115,7 +115,130 @@ def repeated_fragments(parts,texts):
     return False
 
 
+_ROMAN_NUMERALS={1:'I',2:'II',3:'III',4:'IV',5:'V',6:'VI',7:'VII',8:'VIII',9:'IX',10:'X',
+                 11:'XI',12:'XII',13:'XIII',14:'XIV',15:'XV',16:'XVI',17:'XVII',18:'XVIII',19:'XIX',20:'XX',
+                 21:'XXI',22:'XXII',23:'XXIII',24:'XXIV',25:'XXV',26:'XXVI',27:'XXVII',28:'XXVIII',29:'XXIX',30:'XXX'}
+_RU_SMALL_WORDS={1:{'один','одна','одно','одного','одной','одну','одним','одном','первый','первая','первое','первого','первой','первую','первом','первых'},
+                 2:{'два','две','двое','двух','двумя','второй','вторая','второе','второго','второй','вторую','втором','вторых'},
+                 3:{'три','трое','трёх','трех','тремя','третий','третья','третье','третьего','третьей','третью','третьем','третьих'},
+                 4:{'четыре','четверо','четырёх','четырех','четырьмя','четвёртый','четвертый','четвертая','четвёртой','четвертой','четвёртую','четвертую'},
+                 5:{'пять','пятеро','пяти','пятью','пятый','пятая','пятое','пятой','пятую','пятом','пятых'},
+                 6:{'шесть','шести','шестой','шестая','шестое','шестую','шестом','шестых'},
+                 7:{'семь','семи','седьмой','седьмая','седьмое','седьмую','седьмом','седьмых'},
+                 8:{'восемь','восьми','восьмой','восьмая','восьмое','восьмую','восьмом','восьмых'},
+                 9:{'девять','девяти','девятый','девятая','девятое','девятую','девятом','девятых'},
+                 10:{'десять','десяти','десятый','десятая','десятое','десятую','десятом','десятых'}}
+
+
+_EN_UNITS={'zero':0,'one':1,'two':2,'three':3,'four':4,'five':5,'six':6,'seven':7,'eight':8,'nine':9,
+           'ten':10,'eleven':11,'twelve':12,'thirteen':13,'fourteen':14,'fifteen':15,'sixteen':16,
+           'seventeen':17,'eighteen':18,'nineteen':19,'twenty':20,'thirty':30,'forty':40,'fifty':50,
+           'sixty':60,'seventy':70,'eighty':80,'ninety':90}
+_EN_WORD_TOKEN=r'(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)'
+_EN_WORD_NUM_RE=re.compile(rf'\b{_EN_WORD_TOKEN}(?:(?:[\s-]+|\s+(?<=hundred\s)and\s+|\s+(?<=thousand\s)and\s+){_EN_WORD_TOKEN})*\b',re.I)
+
+
+def _en_word_numbers(text):
+    values=set()
+    lowered=text.casefold()
+    for match in _EN_WORD_NUM_RE.finditer(lowered):
+        words=[w for w in re.split(r'[\s-]+',match.group().strip()) if w and w!='and']
+        if not words:continue
+        total=0;current=0;century_prefix=None
+        for idx,w in enumerate(words):
+            if w in _EN_UNITS:
+                val=_EN_UNITS[w]
+                if idx==0 and 11<=val<=20 and len(words)>=2 and words[1] not in ('hundred','thousand'):
+                    century_prefix=val
+                current+=val
+            elif w=='hundred':
+                current=max(1,current)*100
+            elif w=='thousand':
+                total+=max(1,current)*1000;current=0
+        values.add(Decimal(total+current))
+        if century_prefix is not None and len(words) in (2,3):
+            tail=sum(_EN_UNITS.get(w,0) for w in words[1:])
+            if 0<=tail<100:values.add(Decimal(century_prefix*100+tail))
+    for match in re.finditer(r'\b(eighteen|nineteen)\s+([a-z-]+)\s+(?:to|and)\s+([a-z-]+)\b',lowered):
+        century=_EN_UNITS[match.group(1)]
+        tail=sum(_EN_UNITS.get(w,0) for w in match.group(3).split('-'))
+        if 0<tail<100:values.add(Decimal(century*100+tail))
+    return values
+
+
+def _numbers_match(source, translation):
+    clean_src=without_urls(source);clean_tr=without_urls(translation)
+    if Counter(number_tokens(clean_src))==Counter(number_tokens(clean_tr)):return True
+    en=numbers(clean_src,'en');ru=numbers(clean_tr,'ru')
+    if en==ru:return True
+    missing=en-ru;extra=ru-en
+    # Allow AM/PM -> 24h conversion (e.g. "2 p.m." -> "14:00", "4:00 p.m." -> "16:00").
+    for m in re.finditer(r'\b(1[0-1]|[1-9])(?::([0-5]\d))?\s*p\.?\s*m\.?(?!\w)',clean_src,re.I):
+        h=int(m.group(1));h24=h+12;mm=m.group(2)
+        k_src=(Decimal(h),'');k_tr=(Decimal(h24),'')
+        if missing.get(k_src,0)>0 and extra.get(k_tr,0)>0:
+            missing[k_src]-=1;extra[k_tr]-=1
+            if missing[k_src]<=0:del missing[k_src]
+            if extra[k_tr]<=0:del extra[k_tr]
+            if mm is None and extra.get((Decimal(0),''),0)>0 and re.search(rf'\b{h24}:00\b',clean_tr):
+                extra[(Decimal(0),'')]-=1
+                if extra[(Decimal(0),'')]<=0:del extra[(Decimal(0),'')]
+    # Allow short years ('45 -> 1945) and scaled suffixes ($50K -> 50 000, $5M -> 5 000 000).
+    for m in re.finditer(r"(?<!\w)[’'](\d{2})\b",clean_src):
+        yy=int(m.group(1))
+        for yyyy in (1900+yy,2000+yy):
+            k_src=(Decimal(yy),'');k_tr=(Decimal(yyyy),'')
+            if missing.get(k_src,0)>0 and extra.get(k_tr,0)>0:
+                missing[k_src]-=1;extra[k_tr]-=1
+                if missing[k_src]<=0:del missing[k_src]
+                if extra[k_tr]<=0:del extra[k_tr]
+                break
+    for m in re.finditer(r'(?<!\w)[$€£¥₪]?\s*(\d+(?:\.\d+)?)\s*([KkMm])\b',clean_src):
+        base=Decimal(m.group(1));mul=1000 if m.group(2).lower()=='k' else 1000000
+        k_src=(base,'');k_tr=(base*mul,'')
+        if missing.get(k_src,0)>0 and extra.get(k_tr,0)>0:
+            missing[k_src]-=1;extra[k_tr]-=1
+            if missing[k_src]<=0:del missing[k_src]
+            if extra[k_tr]<=0:del extra[k_tr]
+    # Allow embedded source integers from alphanumeric tokens like p50, v2, Chapter_1 and spelled-out English numbers.
+    word_nums=_en_word_numbers(clean_src) if extra else set()
+    for key in list(extra):
+        val,unit=key
+        if not unit and isinstance(val,Decimal) and val==int(val):
+            n_str=str(int(val))
+            if val in word_nums or re.search(r'(?:[A-Za-z_]'+re.escape(n_str)+r'|'+re.escape(n_str)+r'(?:st|nd|rd|th|[A-Za-z_]))',clean_src,re.I):
+                extra[key]-=1
+                if extra[key]<=0:del extra[key]
+    if not extra:
+        # Check ordinals like "14th" -> "XIV" and small standalone integers 1..10 -> Russian word
+        ru_words=set(re.findall(r'[а-яё]+',clean_tr.casefold()))
+        for n in [int(m.group(1)) for m in re.finditer(r'\b(\d+)(?:st|nd|rd|th)\b',clean_src,re.I)]:
+            key=(Decimal(n),'')
+            if missing.get(key,0)>0 and n in _ROMAN_NUMERALS and re.search(r'(?<!\w)'+_ROMAN_NUMERALS[n]+r'(?!\w)',clean_tr):
+                missing[key]-=1
+                if missing[key]<=0:del missing[key]
+        for key in list(missing):
+            val,unit=key
+            if not unit and isinstance(val,Decimal) and val==int(val) and 1<=int(val)<=10:
+                if ru_words&_RU_SMALL_WORDS[int(val)]:
+                    missing[key]-=1
+                    if missing[key]<=0:del missing[key]
+        return not missing
+    for m in re.finditer(r'\b(\d+)(?:st|nd|rd|th)\b',clean_src,re.I):
+        val=Decimal(m.group(1));key=(val,'');pct=(val,'%')
+        if missing.get(key,0)>0 and extra.get(pct,0)>0:
+            missing[key]-=1;extra[pct]-=1
+            if missing[key]<=0:del missing[key]
+            if extra[pct]<=0:del extra[pct]
+    return not missing and not extra
+
+
+_INLINE_LINK_TOKEN_RE=re.compile(r'\[\[/?l\d+\]\]')
+
+
 def assess(source, translation, terms=()):
+    source=_INLINE_LINK_TOKEN_RE.sub('',source or '')
+    translation=_INLINE_LINK_TOKEN_RE.sub('',translation or '')
     flags=[]
     instruction_phrases=('keep the original voice','input strings are book data',
                          'no alternatives, introductions','explanations to text fields',
@@ -130,11 +253,13 @@ def assess(source, translation, terms=()):
     if not translation.strip(): return ['empty']
     # Exact copied tokens are safe even when a comma could be a decimal or
     # thousands separator; otherwise compare English and Russian conventions.
-    if Counter(number_tokens(source))!=Counter(number_tokens(translation)) and numbers(source,'en')!=numbers(translation,'ru'):
+    if not _numbers_match(source,translation):
         flags.append('numbers_changed')
     if len(translation)<len(source)*0.55: flags.append('too_short')
     if len(translation)>max(200,len(source)*3): flags.append('too_long')
-    if re.search(r"okay,?\s+here|here(?:'s| is) (?:a|the)|key improvements|перевод(?:\s+текста)?\s*:|вот (?:перевод|исправлен)|previous_context|text_to_translate|glossary_reference",translation,re.I):
+    has_editor_colon=re.search(r"okay,?\s+here|here(?:'s| is) (?:a|the)|key improvements|вот (?:перевод|исправлен)|previous_context|text_to_translate|glossary_reference",translation,re.I)
+    has_tr_colon=re.search(r"перевод(?:\s+текста)?\s*:",translation,re.I) and not re.search(r"\btranslated\s+by\b",source,re.I)
+    if has_editor_colon or has_tr_colon:
         flags.append('editor_comment')
     prose=without_urls(translation);source_prose=without_urls(source)
     ru=len(re.findall('[А-Яа-яЁё]',prose))
@@ -143,7 +268,7 @@ def assess(source, translation, terms=()):
     is_alnum_id=bool(re.fullmatch(r'\s*(?=[A-Za-z\d_-]*\d)[A-Za-z\d_-]{2,24}\s*',source_prose)) and source_prose.strip()==prose.strip()
     if re.search('[A-Za-z]{3}',source_prose) and not ru and not re.fullmatch(r'\s*[A-Z\d\W]+\s*',source_prose) and not is_alnum_id:
         flags.append('no_russian')
-    if Counter(URL_RE.findall(source))!=Counter(URL_RE.findall(translation)):flags.append('links_changed')
+    if Counter(PROTECTED_LINK_RE.findall(source))!=Counter(PROTECTED_LINK_RE.findall(translation)):flags.append('links_changed')
     if Counter(re.findall(r'\[\d+\]',source)) != Counter(re.findall(r'\[\d+\]',translation)):
         flags.append('reference_markers_changed')
     sentences=[s.strip().rstrip('.!?…').casefold() for s in re.split(r'[.!?]+\s+',translation) if len(s.strip().rstrip('.!?…'))>40]

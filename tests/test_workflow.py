@@ -55,6 +55,12 @@ class UnitTests(unittest.TestCase):
                       [{'id':'a','text':'<p>Один</p>'},{'id':'b','text':'Два'}]]:
             with self.assertRaises(ValueError):validate_result(unit,{'parts':parts,'issues':[]})
         self.assertEqual(validate_result(unit,{'parts':[{'id':'a','text':'Один'},{'id':'b','text':'Два'}],'issues':[]})[0],{'a':'Один','b':'Два'})
+        # Source literal <...> tokens (e.g. <BOS>, <EOS>, <email content>) must survive.
+        tagged={'parts':[{'id':'a','source':'Use <BOS>, <EOS> and <email content>.'}]}
+        ok,_=validate_result(tagged,{'parts':[{'id':'a','text':'Используйте <BOS>, <EOS> и <содержимое письма>.'}],'issues':[]})
+        self.assertIn('<BOS>',ok['a'])
+        with self.assertRaises(ValueError):
+            validate_result(tagged,{'parts':[{'id':'a','text':'<p>Используйте <BOS>, <EOS> и <email content>.</p>'}],'issues':[]})
 
     def test_dropcap_i_rejoins_word_without_inventing_a_space(self):
         from booktranslate.units import model_parts,validate_result
@@ -139,7 +145,7 @@ class UnitTests(unittest.TestCase):
 
     def test_length_loop_recovers_using_plain_translation_with_bounded_budget(self):
         from booktranslate.units import UnitModel
-        model=UnitModel(Config(num_predict=4096));calls=[]
+        model=UnitModel(Config(num_ctx=8192,num_predict=4096));calls=[]
         def request(path,payload):
             calls.append(payload)
             if 'format' in payload:return {'done':True,'done_reason':'length','message':{'content':'loop'}}
@@ -517,6 +523,155 @@ class WorkflowTests(unittest.TestCase):
         client=FakeUnitModel();result=module.resume_workflow(job,client=client)
         self.assertTrue(Path(result['output']).is_file())
         self.assertEqual((client.calls,client.reviews),(0,0))
+
+    def test_inline_link_markers_roundtrip_validation_and_assess(self):
+        from booktranslate.units import UnitModel,make_units,validate_result
+        from booktranslate.quality import assess
+        from booktranslate.model import Block
+        job=self.root/'inline_units_job';dummy=self.root/'dummy.pdf';dummy.write_bytes(b'%PDF-1.4\n')
+        doc={'format':'pdf','title':'Test','nodes':[{'kind':'page','page':1},{'kind':'text','page':1,'ids':['b0000001']}],
+             'pages':[{'page':1,'preview':'','flags':[],'links':[{'kind':'uri','uri':'https://oreil.ly/h0Y8x','inline':True}]}],
+             'outlines':[],'source_pages':1,'selected_pages':[1],'partial':False,'flags':[]}
+        blk=Block('b0000001','Autoregressive models are causal language models today.','text','p1',
+                  {'paragraph_id':'p1-para0','inline_links':[{'id':0,'start':26,'end':48,'uri':'https://oreil.ly/h0Y8x'}]})
+        with Store.create(job,dummy,Config(),doc,[blk]) as s:
+            units=make_units(s)
+        self.assertEqual(len(units),1)
+        seen_prompts=[]
+        client=UnitModel(Config())
+        def fake_request(_path,body):
+            seen_prompts.append(body['messages'][0]['content'])
+            return {'done':True,'done_reason':'stop','message':{'content':json.dumps({
+                'parts':[{'id':'b0000001','text':'Авторегрессионные модели сегодня являются [[l0]]причинными языковыми моделями[[/l0]].'}],
+                'issues':[]},ensure_ascii=False)}}
+        with patch.object(client.ollama,'request',side_effect=fake_request):
+            texts,_=client.translate(units[0],{'title':'Test'},[])
+        self.assertIn('[[l0]]causal language models[[/l0]]',seen_prompts[0])
+        self.assertEqual(texts['b0000001'],'Авторегрессионные модели сегодня являются [[l0]]причинными языковыми моделями[[/l0]].')
+        self.assertEqual(assess(blk.source if hasattr(blk,'source') else blk.text,texts['b0000001']),[])
+        with self.assertRaisesRegex(ValueError,'inline link'):
+            validate_result(units[0],{'parts':[{'id':'b0000001','text':'Авторегрессионные модели без ссылки.'}],'issues':[]})
+        # Plain fallback strips broken markers cleanly with an issue instead of stalling.
+        with patch.object(client.ollama,'translate',return_value=('Авторегрессионные модели [[l0]]без закрытия.',{})):
+            fb_texts,fb_issues=client._plain_fragment(units[0],[])
+        self.assertEqual(fb_texts['b0000001'],'Авторегрессионные модели без закрытия.')
+        self.assertIn('inline_links_fallback',fb_issues)
+
+    def test_emails_domains_phonetics_numbers_and_non_word_dropcaps(self):
+        from booktranslate.units import immutable_text,make_units,model_parts
+        from booktranslate.quality import assess
+        from booktranslate.model import Block
+        for tok in ('hi@huyenchip.com','www.oreilly.com','mailto:support@oreilly.com','/rəˈzilyəns/','<document>'):
+            self.assertTrue(immutable_text(tok),tok)
+        self.assertFalse(immutable_text('A'))
+        self.assertNotIn('numbers_changed',assess('On the 3rd run at p50 latency.','На третьей попытке при задержке 50-й процентиль.'))
+        self.assertEqual(assess('Contact hi@huyenchip.com and www.oreilly.com.','Свяжитесь с hi@huyenchip.com и www.oreilly.com.'),[])
+        job=self.root/'dropcap_guard_job';dummy=self.root/'dummy2.pdf';dummy.write_bytes(b'%PDF-1.4\n')
+        doc={'format':'pdf','title':'Test','nodes':[{'kind':'page','page':1},{'kind':'text','page':1,'ids':['b1','b2']}],
+             'pages':[{'page':1,'preview':'','flags':[],'links':[]}],'outlines':[],'source_pages':1,'selected_pages':[1],'partial':False,'flags':[]}
+        blocks=[Block('b1','G','text','p1',{'paragraph_id':'p1-para0'}),Block('b2',' is for greens.','text','p1',{'paragraph_id':'p1-para0'})]
+        with Store.create(job,dummy,Config(),doc,blocks) as s:
+            units=make_units(s)
+        self.assertFalse(units[0].get('dropcap'))
+        self.assertEqual([p['id'] for p in model_parts(units[0])],['b1','b2'])
+
+    def test_tuning_numbers_bibliography_and_proofread_untranslated_rescue(self):
+        from booktranslate.quality import assess
+        from booktranslate.proofread import check_final_candidate
+        self.assertNotIn('editor_comment',assess('Translated by Muna Lee.','Перевод: Муна Ли.'))
+        self.assertIn('editor_comment',assess('Translated text.','Перевод: вот текст.'))
+        for src,tr in [
+            ('Obtained October 13, 2023, 2 p.m.','Получено 13 октября 2023 года в 14:00.'),
+            ('Closes at 4:00 p.m. ET.','Закрывается в 16:00 по восточному времени.'),
+            ("FDR died in April ’45.",'FDR умер в апреле 1945 года.'),
+            ('From $50K MVPs to $5M+ systems.','От MVP за 50 000 долларов к системам за 5 миллионов.'),
+            ('In nineteen fifteen and eighteen ninety-five.','В 1915 и 1895 годах.'),
+            ('Married with 3 children.','У меня трое детей.'),
+        ]:
+            self.assertNotIn('numbers_changed',assess(src,tr),(src,tr))
+        unit={'id':'u1','parts':[{'id':'a','source':'It was 105 in the shade.'}]}
+        flags=check_final_candidate(unit,{'a':'Было 40 градусов Цельсия в тени.'},[],['untranslated_source','no_russian'])
+        self.assertIn('numbers_changed',flags)
+        with self.assertRaisesRegex(ValueError,'Нарушены числа'):
+            check_final_candidate(unit,{'a':'It stayed 40 in English.'},[],['untranslated_source','no_russian'])
+        from booktranslate.proofread import run_final_review
+        from booktranslate.workflow import save_unit
+        from booktranslate.model import Block
+        job=self.root/'proofread_e2e_job';dummy=self.root/'dummy_pr.pdf';dummy.write_bytes(b'%PDF-1.4\n')
+        doc={'format':'pdf','title':'Test','nodes':[{'kind':'page','page':1},{'kind':'text','page':1,'ids':['b1']}],
+             'pages':[{'page':1,'preview':'','flags':[],'links':[]}],'outlines':[],'source_pages':1,'selected_pages':[1],'partial':False,'flags':[]}
+        with Store.create(job,dummy,Config(),doc,[Block('b1','These are Management 101 fundamentals that have been around awhile.','text','p1')]) as s:
+            u={'id':'u0000001','location':'p1','section':'','context':'','parts':[{'id':'b1','source':'These are Management 101 fundamentals that have been around awhile.'}]}
+            s.db.execute("CREATE TABLE workflow_units(id TEXT PRIMARY KEY,payload TEXT NOT NULL,translated INTEGER DEFAULT 0,review_pass INTEGER DEFAULT 0,flags TEXT DEFAULT '[]',issues TEXT DEFAULT '[]',translations_hash TEXT)")
+            s.db.execute('CREATE TABLE workflow_events(n INTEGER PRIMARY KEY,unit_id TEXT,phase TEXT,created TEXT,accepted INTEGER,data TEXT)')
+            s.db.execute('INSERT INTO workflow_units(id,payload) VALUES(?,?)',(u['id'],json.dumps(u)))
+            save_unit(s,u,{'b1':u['parts'][0]['source']},['final_review_failed','mostly_english','no_russian'],['source_preserved_untranslated'],'final_warning',2)
+            class RescueClient:
+                def proofread(self,*_a):
+                    return {'b1':'Это базовые принципы управления, которые существуют уже давно.'},[]
+            self.assertTrue(run_final_review(s,RescueClient(),{}))
+            rec=s.db.execute('SELECT flags,issues FROM workflow_units WHERE id=?',(u['id'],)).fetchone()
+            self.assertNotIn('untranslated_source',json.loads(rec['flags']))
+            self.assertNotIn('source_preserved_untranslated',json.loads(rec['issues']))
+            self.assertEqual(s.rows()[0]['translation'],'Это базовые принципы управления, которые существуют уже давно.')
+
+    def test_keep_russian_over_source_for_idiom_and_time_repeat_plus_dropcap_digit_and_proofread_fallback(self):
+        import booktranslate.workflow as wf
+        from booktranslate.units import UnitModel,InvalidCandidate,validate_result
+        from booktranslate.model import Block
+        epub=self.root/'candor_like.epub'
+        from test_fast_workflow import custom_epub
+        custom_epub(epub,['Your 1:1s work better when not at 2 P.M., avoid 2 P.M. and wake at 5 A.M.'])
+        class ReviewGoodRepairFails(FakeUnitModel):
+            def translate(self,unit,*a):
+                return {p['id']:'Ваши индивидуальные встречи проходят лучше не в 14 часов дня, избегайте встреч в это время и вставайте в 5 утра.' for p in unit['parts']},[]
+            def review(self,unit,texts,*a):
+                return texts,[]
+            def repair(self,*a,**k):
+                raise InvalidCandidate('repair placeholder failed',{})
+            def proofread(self,unit,texts,*a):
+                return texts,[]
+        res=wf.workflow(epub,self.root/'jobs_candor',self.root/'out_candor',client=ReviewGoodRepairFails(),mode='fast')
+        self.assertEqual(res['untranslated_units'],0)
+        drop_unit={'id':'ud','dropcap':['d1','d2'],'dropcap_gap':'','parts':[{'id':'d1','source':'O'},{'id':'d2','source':'n September 9, 1922.'}]}
+        d_texts,_=validate_result(drop_unit,{'parts':[{'id':'d1','text':'9 сентября 1922 года.'}],'issues':[]})
+        self.assertEqual((d_texts['d1'],d_texts['d2']),('9',' сентября 1922 года.'))
+        model=UnitModel(Config())
+        unit={'id':'u_raw','parts':[{'id':'b1','source':'First part.'},{'id':'b2','source':'Second part.'}]}
+        with patch.object(model,'_generate',side_effect=InvalidCandidate('ids',{})) as gen,patch.object(model,'_safe_generate',return_value=({'b1':'Первая часть.','b2':'Вторая часть.'},[])) as safe:
+            out,_=model.proofread(unit,{'b1':'First part.','b2':'Second part.'},{},[])
+        self.assertEqual(gen.call_args.kwargs['final'],True)
+        safe.assert_called_once()
+        self.assertEqual(out['b1'],'Первая часть.')
+
+    def test_safe_generate_keeps_inline_links_fallback_avoids_double_url_shift_and_handles_budget_error(self):
+        from booktranslate.units import UnitModel,InvalidCandidate
+        from booktranslate.translation import TranslationError
+        url_src='See EC2 at https://aws.amazon.com/ec2/instance-types/.'
+        unit={
+            'id':'u_links',
+            'context':'Context',
+            'parts':[{'id':'b1','source':url_src,'inline_links':[
+                {'id':0,'start':4,'end':7,'uri':'https://aws.amazon.com/ec2/'},
+                {'id':1,'start':11,'end':54,'uri':'https://aws.amazon.com/ec2/instance-types/'},
+            ]}],
+        }
+        model=UnitModel(Config(),url_ranges={'b1':[(11,53)]})
+        plain_calls=[]
+        def fake_plain(prompt,*a,**kw):
+            plain_calls.append(prompt)
+            token=[tok for tok in prompt.split() if 'ZXU' in tok][0]
+            return f'Смотрите EC2 по адресу {token}.',{}
+        with patch.object(model,'_generate',side_effect=InvalidCandidate('bad inline',{})),patch.object(model.ollama,'translate',side_effect=fake_plain):
+            texts,issues=model.translate(unit,{},[])
+        self.assertEqual(len(plain_calls),1)
+        self.assertIn('https://aws.amazon.com/ec2/instance-types/',texts['b1'])
+        self.assertIn('inline_links_fallback',issues)
+        big_unit={'id':'u_big','context':'Long','parts':[{'id':'b2','source':'Generative AI landscape text.'}]}
+        with patch.object(model,'_generate',side_effect=TranslationError('Prompt exceeds conservative context budget')),patch.object(model,'_safe_generate',return_value=({'b2':'Ландшафт генеративного ИИ.'},[])) as safe:
+            p_texts,_=model.proofread(big_unit,{'b2':'Generative AI landscape text.'},{},[])
+        safe.assert_called_once()
+        self.assertEqual(p_texts['b2'],'Ландшафт генеративного ИИ.')
 
 
 if __name__=='__main__':unittest.main()

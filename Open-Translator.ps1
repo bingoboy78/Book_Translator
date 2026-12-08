@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $translatorUiRoot = $PSScriptRoot
 $translatorUiUrl = 'http://127.0.0.1:8765'
 function Test-TranslatorUi {

@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import pymupdf as fitz
 
+from .pdf_paragraphs import MONO
+
 LAYOUT_KEYWORD='booktranslate-reader-v2'
 
 
@@ -17,6 +19,7 @@ def navigation_title(text):
 
 
 _CAPTION_RE=re.compile(r'(?i)^\s*(?:figure|fig\.?|table|рисунок|рис\.?|таблица)\s+\d')
+_STRICT_CAPTION_RE=re.compile(r'(?i)^\s*(?:figure|fig\.?|table|рисунок|рис\.?|таблица)\s+\d+(?:[.-]\d+)*\s*[.:](?:\s|$)')
 
 
 def detect_running_headers_footers(pdf,selected):
@@ -87,11 +90,19 @@ def callout_boxes(page,exclude_rects=()):
             lb=fitz.Rect(l['bbox']);txt=''.join(s['text'] for s in l['spans']).strip()
             if txt:text_lines.append((lb,txt))
     boxes=[]
+    img_rects=[fitz.Rect(i['bbox']) for i in page.get_image_info()]
+    caption_rects=[]
+    for b in page.get_text('dict')['blocks']:
+        if b['type']!=0:continue
+        txt=' '.join(''.join(s['text'] for s in l['spans']).strip() for l in b['lines']).strip()
+        if _STRICT_CAPTION_RE.match(txt):caption_rects.append(fitz.Rect(b['bbox']))
     for d in drawings:
         r=fitz.Rect(d['rect'])
         if r.width<pw*0.42 or r.height<14 or r.get_area()>=pw*ph*0.65:continue
         if any(r.intersects(ex) for ex in exclude_rects):continue
         if any(r.intersects(dp) for dp in diagram_prims):continue
+        if any(r.intersects(ir) for ir in img_rects):continue
+        if any(min(r.x1,cr.x1)-max(r.x0,cr.x0)>20 and (-4<=cr.y0-r.y1<=28 or -4<=r.y0-cr.y1<=28) for cr in caption_rects):continue
         lines_inside=[txt for lb,txt in text_lines if r.contains((lb.tl+lb.br)/2)]
         words=sum(len(t.split()) for t in lines_inside)
         if words>=3 and len(lines_inside)>=1:
@@ -112,10 +123,13 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
     page_area=page.rect.get_area()
     text_dict=page.get_text('dict')
     words=page.get_text('words')
-    # Collect short label lines eligible to be absorbed into diagrams
+    # Collect short label lines eligible to be absorbed into diagrams (never tear off lines from wide prose paragraphs)
     label_lines=[]
     for b in text_dict['blocks']:
         if b['type']!=0:continue
+        b_rect=fitz.Rect(b['bbox'])
+        wide_prose=len(b['lines'])>=2 and b_rect.width>=pw*0.5 and sum(len(''.join(s['text'] for s in ln['spans']).split()) for ln in b['lines'])>12
+        if wide_prose:continue
         for l in b['lines']:
             lb=fitz.Rect(l['bbox'])
             txt=''.join(s['text'] for s in l['spans']).strip()
@@ -124,7 +138,10 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
             if _CAPTION_RE.match(txt):continue
             label_lines.append((lb,txt))
 
-    boxes=[(fitz.Rect(i['bbox']),True,True) for i in page.get_image_info()]
+    boxes=[]
+    for i in page.get_image_info():
+        ir=fitz.Rect(i['bbox'])
+        boxes.append((ir,ir.width>=22 or ir.height>=22,True,False))
     for drawing in page.get_drawings():
         box=fitz.Rect(drawing['rect'])
         if box.get_area()>=page_area*0.85:continue
@@ -133,35 +150,42 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
         curved=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for item in drawing['items'])
         rectangle=any(item[0]=='re' and item[1].width>8 and item[1].height>8 for item in drawing['items'])
         line_seg=any(item[0]=='l' and (abs(item[1].x-item[2].x)>8 or abs(item[1].y-item[2].y)>8) for item in drawing['items'])
-        boxes.append((box+(-1,-1,1,1),colored or curved or rectangle or line_seg,False))
-    boxes=[(b&page.rect,eligible,is_img) for b,eligible,is_img in boxes if b.get_area()<page_area*0.85]
+        tiny=box.width<=12 and box.height<=12
+        thin_filled=(not curved and not line_seg and (box.height<=3 or box.width<=3))
+        elig=(colored or curved or rectangle or line_seg) and not tiny and not thin_filled
+        boxes.append((box+(-1,-1,1,1),elig,False,elig))
+    boxes=[(b&page.rect,eligible,is_img,has_drw) for b,eligible,is_img,has_drw in boxes if b.get_area()<page_area*0.85]
     # Merge nearby graphic primitives (14pt bridge handles fragmented diagram shapes around labels)
     merged=[]
-    for box,eligible,is_img in boxes:
+    for box,eligible,is_img,has_drw in boxes:
         changed=True
         while changed:
             changed=False
-            for i,(other,o_elig,o_img) in enumerate(merged):
+            for i,(other,o_elig,o_img,o_drw) in enumerate(merged):
                 if (box+(-14,-14,14,14)).intersects(other):
-                    merged.pop(i);box|=other;eligible=eligible or o_elig;is_img=is_img or o_img;changed=True;break
-        merged.append((box,eligible,is_img))
+                    merged.pop(i);box|=other;eligible=eligible or o_elig;is_img=is_img or o_img;has_drw=has_drw or o_drw;changed=True;break
+        merged.append((box,eligible,is_img,has_drw))
 
     # Expand each candidate diagram to include internal/enclosed label lines, then re-merge if bridged
     expanded=[]
-    for box,eligible,is_img in merged:
-        if not eligible or box.width<=5 or box.height<=5:continue
+    for box,eligible,is_img,has_drw in merged:
+        if not eligible or (box.width<24 and box.height<24):continue
         if any((box&ex).get_area()>max(1,box.get_area())*0.6 for ex in exclude_rects):continue
-        # Only absorb labels if this looks like a real figure/diagram (image or multi-primitive / non-trivial geometry)
+        # Only absorb labels truly inside the figure or short adjacent chart labels; never swallow side-by-side prose lines
         changed=True
         while changed:
             changed=False
             probe=box+(-8,-8,8,8)
             for lb,txt in label_lines:
                 if box.contains(lb):continue
-                # Absorb short labels or text inside/adjacent to diagram shapes, never full-width prose lines
-                if probe.intersects(lb) and lb.width<pw*0.65 and len(txt.split())<=12:
-                    if not any(lb.intersects(ex) for ex in exclude_rects):
-                        box|=lb;changed=True
+                if not probe.intersects(lb) or lb.width>=pw*0.65 or len(txt.split())>12:continue
+                if any(lb.intersects(ex) for ex in exclude_rects):continue
+                lb_area=max(1.0,lb.get_area())
+                inside=(box&lb).get_area()/lb_area>=0.5
+                if not inside:
+                    if not has_drw and box.width<150 and box.height<150:continue
+                    if not ((len(txt.split())<=5 and lb.width<=120) or (lb.x0>=box.x0-16 and lb.x1<=box.x1+16)):continue
+                box|=lb;changed=True
         expanded.append((box&page.rect,is_img))
 
     final=[]
@@ -175,13 +199,16 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
         final.append((box,is_img))
 
     def region_ok(box,is_img):
-        if box.width<=5 or box.height<=5 or box.get_area()>=page_area*0.85:return False
+        if (box.width<24 and box.height<24) or (not is_img and (box.width<24 or box.height<24)) or box.width<=5 or box.height<=5 or box.get_area()>=page_area*0.85:return False
         if any((box&ex).get_area()>max(1,box.get_area())*0.5 for ex in exclude_rects):return False
         if is_img:return True
         # Count graphic primitives inside this region; single border/rule around long prose is not a diagram
         prims=[d for d in page.get_drawings() if fitz.Rect(d['rect']).intersects(box) and fitz.Rect(d['rect']).get_area()<page_area*0.85]
         has_curves=any(item[0]=='c' or (item[0]=='l' and abs(item[1].x-item[2].x)>3 and abs(item[1].y-item[2].y)>3) for d in prims for item in d['items'])
         has_fill=any(d.get('fill') is not None and any(c<0.92 for c in d['fill']) for d in prims)
+        only_horiz=prims and all(abs(d['rect'][3]-d['rect'][1])<=3 for d in prims)
+        only_vert=prims and all(abs(d['rect'][2]-d['rect'][0])<=3 for d in prims)
+        if only_horiz or only_vert:return False
         contained=[w for w in words if fitz.Rect(w[:4]).get_area() and (fitz.Rect(w[:4])&box).get_area()/fitz.Rect(w[:4]).get_area()>0.7]
         if not has_curves and len(prims)<=2 and len(contained)>18:return False
         if not has_curves and box.width>=pw*0.42 and len(contained)>=3 and len(prims)<=2:return False
@@ -191,6 +218,44 @@ def figure_regions(page,exclude_rects=(),ignored_rects=()):
         return True
 
     return [b for b,is_img in final if region_ok(b,is_img)]
+
+
+def attach_visual_captions(page,boxes,ignored_rects=()):
+    """Expand visual boxes (figures, charts, tables) to absorb their adjacent Figure/Table caption."""
+    if not boxes:return []
+    blocks=[]
+    for b in page.get_text('dict')['blocks']:
+        if b['type']!=0:continue
+        rect=fitz.Rect(b['bbox'])
+        if any(rect.intersects(ig) for ig in ignored_rects):continue
+        txt=' '.join(''.join(s['text'] for s in l['spans']).strip() for l in b['lines']).strip()
+        if _STRICT_CAPTION_RE.match(txt):blocks.append(rect)
+    result=[fitz.Rect(b) for b in boxes]
+    for cap in blocks:
+        best_idx=None;best_gap=1e9
+        for idx,box in enumerate(result):
+            # Caption is directly above or below the figure/table and overlaps horizontally (or shares left edge)
+            horiz_ok=(min(cap.x1,box.x1)-max(cap.x0,box.x0)>20) or (cap.x0<=box.x0+40 and cap.x1>=box.x0)
+            if not horiz_ok:continue
+            gap_below=cap.y0-box.y1
+            gap_above=box.y0-cap.y1
+            if -6<=gap_below<=28 and abs(gap_below)<best_gap:
+                best_gap=abs(gap_below);best_idx=idx
+            elif -6<=gap_above<=28 and abs(gap_above)<best_gap:
+                best_gap=abs(gap_above);best_idx=idx
+        if best_idx is not None:
+            result[best_idx]=(result[best_idx]|cap)&page.rect
+    # Re-merge any boxes that now overlap after caption attachment
+    merged=[]
+    for box in result:
+        changed=True
+        while changed:
+            changed=False
+            for i,other in enumerate(merged):
+                if box.intersects(other):
+                    merged.pop(i);box|=other;changed=True;break
+        merged.append(box)
+    return merged
 
 
 def image_pixmap(store,node):
@@ -283,6 +348,14 @@ def presentation(store,rows):
                 if spans or node.get('heading_level'):
                     node['kind']='heading' if level else 'text'
                 if node['kind']=='heading':node['heading_level']=level or 2
+                if spans and meta.get('mono'):
+                    tot_c=sum(max(1,len(s['text'].strip())) for s in spans) or 1
+                    mono_c=sum(len(s['text'].strip()) for s in spans if MONO.search(s.get('font','')))
+                    if mono_c<tot_c*0.7:node['mono_override']=False
+                if spans:
+                    tot_c=sum(max(1,len(s['text'].strip())) for s in spans) or 1
+                    node['_avg_sz']=sum(s['size']*max(1,len(s['text'].strip())) for s in spans)/tot_c
+                if bbox:node['_bbox']=bbox
     # Bind actual source bookmarks to their visible heading, including split lines.
     removed=set();insertions={}
     for outline in doc.get('outlines',[]):
@@ -318,6 +391,11 @@ def presentation(store,rows):
             node['toc_include']=False
         if node['kind']=='image' and id(node) not in visible_images:
             result.extend(legacy_figures.pop(node['page'],[]));continue
+        if node['kind']=='image' and id(node) in visible_images and node.get('asset') and not node.get('source_clip'):
+            asset_path=Path(store.job)/node['asset']
+            if asset_path.is_file():
+                pix=fitz.Pixmap(str(asset_path))
+                if pix.width<45 and pix.height<45:continue
         result.append(node)
         if node['kind']=='page':result.extend(insertions.pop(node['page'],[]))
     joined=[]
@@ -331,6 +409,84 @@ def presentation(store,rows):
         joined.append(node)
     if source.is_file():
         from .pdf_formulas import preserve_formulas
-        with fitz.open(source) as pdf:joined=preserve_formulas(joined,rows,pdf)
+        with fitz.open(source) as pdf:
+            joined=preserve_formulas(joined,rows,pdf)
+            joined=_pair_side_images_and_indents(joined,rows,store,pdf,style,notes_pages)
+    for n in joined:
+        n.pop('_bbox',None)
+        n.pop('_avg_sz',None)
     doc['nodes']=joined
     return doc
+
+
+def _node_image_rect(node,store,pdf):
+    if node.get('bbox'):return fitz.Rect(node['bbox'])
+    if node.get('source_clip'):return fitz.Rect(node['source_clip'])
+    if node.get('asset') and 1<=node.get('page',0)<=len(pdf):
+        asset_path=Path(store.job)/node['asset']
+        if asset_path.is_file():
+            pix=fitz.Pixmap(str(asset_path))
+            dpi=node.get('dpi',150) or 150
+            w_pt,h_pt=pix.width*72.0/dpi,pix.height*72.0/dpi
+            for info in pdf[node['page']-1].get_image_info():
+                ir=fitz.Rect(info['bbox'])
+                if abs(ir.width-w_pt)<15 and abs(ir.height-h_pt)<15:return ir
+    return None
+
+
+def _pair_side_images_and_indents(nodes,rows,store,pdf,style=None,notes_pages=()):
+    """Align small side-by-side icons to the left of their text block, mark bottom-of-page footnotes, and preserve prose indents."""
+    margin_counts=Counter();body_top={}
+    for n in nodes:
+        if n['kind']=='text' and n.get('_bbox') and n.get('ids'):
+            meta=rows[n['ids'][0]].get('meta',{})
+            if not meta.get('callout') and not meta.get('list_item'):
+                margin_counts[round(n['_bbox'][0],0)]+=1
+            if style and n.get('_avg_sz',style.body)>style.body*0.88:
+                pn=n.get('page',0)
+                if pn not in body_top or n['_bbox'][1]<body_top[pn]:
+                    body_top[pn]=n['_bbox'][1]
+    body_x0=margin_counts.most_common(1)[0][0] if margin_counts else None
+    notes_start=min(notes_pages) if notes_pages else None
+    out=list(nodes);paired_text=set();i=0
+    while i<len(out)-1:
+        a,b=out[i],out[i+1]
+        if a.get('page')==b.get('page'):
+            pair=None
+            if a['kind']=='image' and a.get('role')=='figure' and b['kind']=='text' and b.get('_bbox'):
+                pair=(i,i+1,a,b)
+            elif b['kind']=='image' and b.get('role')=='figure' and a['kind']=='text' and a.get('_bbox'):
+                pair=(i+1,i,b,a)
+            if pair:
+                img_idx,txt_idx,img_node,txt_node=pair
+                img_rect=_node_image_rect(img_node,store,pdf)
+                tb=fitz.Rect(txt_node['_bbox'])
+                if img_rect and img_rect.width<=110 and img_rect.height<=110:
+                    vert_ok=abs(img_rect.y0-tb.y0)<=18 or min(img_rect.y1,tb.y1)>=max(img_rect.y0,tb.y0)-4
+                    horiz_ok=img_rect.x1<=tb.x0+8 and tb.x0-img_rect.x1<=45
+                    if vert_ok and horiz_ok:
+                        img_node['side_with_next']=True
+                        paired_text.add(id(txt_node))
+                        if img_idx>txt_idx:
+                            out[txt_idx],out[img_idx]=img_node,txt_node
+                        i+=2;continue
+        i+=1
+    for n in out:
+        if n['kind']!='text' or id(n) in paired_text or not n.get('_bbox') or not n.get('ids'):continue
+        pn=n.get('page',0);meta=rows[n['ids'][0]].get('meta',{})
+        src=' '.join(rows[bid]['source'] for bid in n['ids']).strip()
+        if style and 1<=pn<=len(pdf) and (notes_start is None or pn<notes_start):
+            page_h=pdf[pn-1].rect.height
+            avg_sz=n.get('_avg_sz',style.body)
+            top_prose=body_top.get(pn)
+            is_fn=(n['_bbox'][1]>page_h*0.50 and avg_sz<=style.body*0.85 and not meta.get('callout')
+                   and top_prose is not None and top_prose<n['_bbox'][1]-20
+                   and bool(re.match(r'^\s*(?:\[\d{1,3}\]|\d{1,3}(?:[.)]|\s))',src)))
+            if is_fn:
+                n['footnote']=True
+                continue
+        if body_x0 is not None:
+            is_mono=n.get('mono_override',meta.get('mono'))
+            if not meta.get('callout') and not meta.get('list_item') and not is_mono and n['_bbox'][0]>=body_x0+12:
+                n['indented']=True
+    return out

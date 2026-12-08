@@ -6,10 +6,103 @@ import pymupdf as fitz
 from .model import add_text
 from .epub import extract_epub
 from . import windows_ocr
-from .pdf_structure import BookStyle,figure_regions,detect_running_headers_footers,is_diagram_table_false_positive,callout_boxes
+from .pdf_structure import BookStyle,figure_regions,detect_running_headers_footers,is_diagram_table_false_positive,callout_boxes,attach_visual_captions
 from .pdf_paragraphs import reconstruct,normalize,restore_raw,MONO,starts_item
 
-EXTRACTION_REVISION=6
+EXTRACTION_REVISION=8
+_PDF_HTML_ARTIFACT=re.compile(r'^(?:[A-Z]="htt_\d+"?|arti=\d+\s+aria-label=|<\s*C/[a-z]+:[^>]+>)$')
+
+
+def _map_raw_offset(pos,edits,end=False):
+    delta=0
+    for e in edits:
+        a,b,rep=e['start'],e['end'],e['replacement']
+        if b<=pos:
+            delta+=len(rep)-(b-a)
+        elif a<pos:
+            return a+delta+(0 if end and not rep else len(rep))
+        else:
+            break
+    return pos+delta
+
+
+def _attach_inline_links(paragraph_raw,value,edits,lines,blocks_slice,page_words,page_links,link_rects):
+    """Map PDF URI link rectangles onto clean block text offsets without altering source text."""
+    if not blocks_slice or not page_words or not link_rects:
+        return
+    # Locate each source line inside paragraph_raw and word offsets within that line.
+    line_word_spans=[]
+    raw_cursor=0
+    for line in lines:
+        ltxt=line.get('text','')
+        if not ltxt:continue
+        lpos=paragraph_raw.find(ltxt,raw_cursor)
+        if lpos<0:
+            stripped=ltxt.strip()
+            lpos=paragraph_raw.find(stripped,raw_cursor) if stripped else -1
+            if lpos<0:continue
+            ltxt=stripped
+        raw_cursor=lpos+len(ltxt)
+        lbox=fitz.Rect(line['bbox'])+(-1.5,-1.5,1.5,1.5)
+        lwords=sorted((w for w in page_words if fitz.Point((w[0]+w[2])/2,(w[1]+w[3])/2) in lbox),key=lambda w:(w[0],w[1]))
+        wpos=0
+        spans=[]
+        for w in lwords:
+            idx=ltxt.find(w[4],wpos)
+            if idx<0:continue
+            spans.append((w,lpos+idx,lpos+idx+len(w[4])))
+            wpos=idx+len(w[4])
+        if spans:
+            line_word_spans.append(spans)
+    if not line_word_spans:
+        return
+    raw_links=[]
+    for link_idx,rect in sorted(link_rects.items()):
+        uri=(page_links[link_idx].get('uri') or '').strip()
+        if not uri:continue
+        hit=[]
+        for spans in line_word_spans:
+            for w,ra,rb in spans:
+                cy=(w[1]+w[3])/2
+                if rect.y0<=cy<=rect.y1 and (min(w[2],rect.x1)-max(w[0],rect.x0))>max(1.0,(w[2]-w[0])*0.4):
+                    hit.append((ra,rb))
+        if hit:
+            raw_links.append([hit[0][0],hit[-1][1],uri,{link_idx}])
+    if not raw_links:
+        return
+    raw_links.sort(key=lambda item:(item[0],item[1]))
+    # Merge consecutive rectangles of the same URI split across a line wrap.
+    merged=[]
+    for cur in raw_links:
+        if merged and merged[-1][2]==cur[2] and re.fullmatch(r'[\s\u00ad-]*',paragraph_raw[merged[-1][1]:cur[0]]):
+            merged[-1][1]=max(merged[-1][1],cur[1])
+            merged[-1][3].update(cur[3])
+        else:
+            merged.append(cur)
+    val_links=[]
+    for ra,rb,uri,idxs in merged:
+        va=max(0,min(len(value),_map_raw_offset(ra,edits,end=False)))
+        vb=max(va,min(len(value),_map_raw_offset(rb,edits,end=True)))
+        if va<vb and value[va:vb].strip():
+            val_links.append((va,vb,uri,idxs))
+    if not val_links:
+        return
+    cursor=0
+    for blk in blocks_slice:
+        b_off=value.find(blk.text,cursor)
+        if b_off<0:continue
+        b_end=b_off+len(blk.text)
+        cursor=b_end
+        attached=[];last_end=-1
+        for va,vb,uri,idxs in val_links:
+            if va>=b_off and vb<=b_end:
+                la,lb=va-b_off,vb-b_off
+                if la<last_end:continue
+                attached.append({'id':len(attached),'start':la,'end':lb,'uri':uri})
+                last_end=lb
+                for idx in idxs:page_links[idx]['inline']=True
+        if attached:
+            blk.meta['inline_links']=attached
 
 
 def word_counts(text):
@@ -136,9 +229,12 @@ def extract_pdf(source, job, config, pages=None):
                             ocr_dict=None;flags.append('ocr_unavailable');ocr_error=str(error)[:300]
                 else: flags.append('ocr_required')
             if not raw.strip() and not images and not drawings: flags.append('blank_page')
-            links=[]
+            links=[];link_rects={}
             for link in p.get_links():
-                if link['kind']==fitz.LINK_URI: links.append({'kind':'uri','uri':link.get('uri','')})
+                if link['kind']==fitz.LINK_URI:
+                    uri=link.get('uri','')
+                    if link.get('from') is not None:link_rects[len(links)]=fitz.Rect(link['from'])
+                    links.append({'kind':'uri','uri':uri})
                 elif link['kind']==fitz.LINK_GOTO: links.append({'kind':'page','page':link.get('page',-1)+1})
                 else: flags.append('unsupported_link')
             rec={'page':pn,'preview':preview,'flags':flags,'links':links}
@@ -148,12 +244,15 @@ def extract_pdf(source, job, config, pages=None):
             nodes.append({'kind':'page','page':pn})
             section=next((title for _,title,page in reversed(toc) if page<=pn),'')
             text_dict=ocr_dict if ocr_dict is not None else p.get_text('dict',textpage=tp,sort=True)
-            tables=[]
+            tables=[];visual_tables=[]
             if tp is None and ocr_dict is None:
                 try:
                     for table in p.find_tables().tables:
                         if table.row_count<2 or table.col_count<2: continue
                         if is_diagram_table_false_positive(p,table): continue
+                        if config.preserve_visual_blocks:
+                            visual_tables.append((fitz.Rect(table.bbox)+(-2,-2,2,2))&p.rect)
+                            continue
                         table_data=native_table_cells(p,table,text_dict)
                         if table_data is None:
                             flags.append('table_detection_failed')
@@ -164,18 +263,22 @@ def extract_pdf(source, job, config, pages=None):
             items=[]
             # Preserve graphics as a source-page facsimile, with translated text alongside.
             # This also preserves vector arrows, equations and text embedded in illustrations.
-            if images or drawings:
+            if images or drawings or visual_tables:
                 flags.append('figure_labels_review' if not tables else 'layout_review')
                 nodes.append({'kind':'image','role':'page_facsimile','asset':preview,'page':pn,'caption':f'Оригинал страницы {pn}: графика и расположение элементов'})
-            table_rects=[rect for rect,_,_,_ in tables]
+            table_rects=[rect for rect,_,_,_ in tables]+visual_tables
             page_ignored=ignored_headers.get(index,[])
             callouts=callout_boxes(p,exclude_rects=table_rects)
             # Keep actual illustrations separately (excluding accepted tables and callouts), absorbing diagram-internal labels.
             fig_boxes=figure_regions(p,exclude_rects=table_rects+callouts,ignored_rects=page_ignored)
+            if config.preserve_visual_blocks:
+                fig_boxes=attach_visual_captions(p,fig_boxes+visual_tables,ignored_rects=page_ignored)
+                table_rects=[rect for rect,_,_,_ in tables]
+            fig_dpi=240 if config.preserve_visual_blocks else 150
             for number,box in enumerate(fig_boxes):
                 asset=f'assets/figure-{pn:04}-{number:03}.png'
-                p.get_pixmap(clip=box,dpi=150,alpha=False).save(job/asset)
-                items.append((box.y0,box.x0,{'kind':'image','role':'figure','asset':asset,'page':pn,'caption':''}))
+                p.get_pixmap(clip=box,dpi=fig_dpi,alpha=False).save(job/asset)
+                items.append((box.y0,box.x0,{'kind':'image','role':'figure','asset':asset,'page':pn,'dpi':fig_dpi,'bbox':[box.x0,box.y0,box.x1,box.y1],'caption':''}))
             for rect,data,col_ratios,spans_out in tables:
                 cells=[]
                 for row in data:
@@ -193,13 +296,16 @@ def extract_pdf(source, job, config, pages=None):
                 return None
             for block in text_dict['blocks']:
                 if block['type']!=0: continue
-                lines=[];span_sizes=[];block_spans=[]
-                for line in block['lines']:
+                lines=[];span_sizes=[];block_spans=[];artifact_lines=set()
+                for line_idx,line in enumerate(block['lines']):
+                    line_raw=''.join(span['text'] for span in line['spans']).strip()
+                    is_artifact=bool(_PDF_HTML_ARTIFACT.match(line_raw))
+                    if is_artifact:artifact_lines.add(line_idx)
                     spans=[];excl_spans=[]
                     for span in line['spans']:
-                        box=fitz.Rect(span['bbox']);why=_span_excluded(box)
+                        box=fitz.Rect(span['bbox']);why='artifact' if is_artifact else _span_excluded(box)
                         if why is not None:
-                            if why in ('figure','header'):excl_spans.append(span['text'])
+                            if why in ('figure','header','artifact'):excl_spans.append(span['text'])
                             continue
                         spans.append(span['text']);span_sizes.append(span['size']);block_spans.append(span)
                     if excl_spans:
@@ -215,7 +321,8 @@ def extract_pdf(source, job, config, pages=None):
                 if re.match(r'(?i)^(figure|table)\s+\d',text): kind='caption'
                 # Use accepted spans only: table cells, diagram labels, and running headers are already handled above.
                 accepted={'lines':[]}
-                for line in block['lines']:
+                for line_idx,line in enumerate(block['lines']):
+                    if line_idx in artifact_lines:continue
                     spans=[span for span in line['spans'] if _span_excluded(fitz.Rect(span['bbox'])) is None]
                     if spans:accepted['lines'].append(dict(line,spans=spans))
                 for group in book_style.groups(accepted):
@@ -228,20 +335,29 @@ def extract_pdf(source, job, config, pages=None):
                     total_chars=sum(max(1,len(s['text'].strip())) for s in g_spans) or 1
                     italic_chars=sum(len(s['text'].strip()) for s in g_spans if (s.get('flags',0)&2) or 'italic' in s.get('font','').lower() or 'oblique' in s.get('font','').lower())
                     is_italic=italic_chars>=total_chars*0.85
+                    mono_chars=sum(len(s['text'].strip()) for s in g_spans if MONO.search(s.get('font','')))
+                    literal=bool(g_spans) and mono_chars>=total_chars*0.7
                     item={'kind':group_kind,'page':pn,'text':value,'bbox':group['bbox'],'lines':group['source_lines'],
-                          'callout':in_callout,'italic':is_italic,'list_item':starts_item(value)}
+                          'callout':in_callout,'italic':is_italic,'list_item':starts_item(value),'mono':literal}
                     if level and group_kind=='heading':item['heading_level']=level
                     items.append((group['bbox'][1],group['bbox'][0],item))
+            page_words=[]
+            if link_rects:
+                raw_words=p.get_text('words',textpage=tp,sort=False)
+                excl_rects=table_rects+fig_boxes+page_ignored
+                page_words=[w for w in raw_words if not any(fitz.Point((w[0]+w[2])/2,(w[1]+w[3])/2) in r for r in excl_rects)]
             for ordinal,item in enumerate(reconstruct([item for _,_,item in sorted(items,key=lambda x:(x[0],x[1]))])):
                 if 'text' in item:
                     paragraph_raw=item.pop('text');lines=item.pop('lines');bbox=item.pop('bbox')
                     in_callout=item.pop('callout',False);is_italic=item.pop('italic',False);is_list=item.pop('list_item',False)
-                    literal=any(MONO.search(line.get('font','')) for line in lines)
+                    literal=item.pop('mono',False)
                     value,edits=normalize(paragraph_raw,literal=literal)
                     restore_raw(value,paragraph_raw,edits)
                     ids=add_text(blocks,value,item['kind'],f'p{pn}',config,preserve_whitespace=literal,section=section,bbox=bbox,context=value[:1600],
                         paragraph_id=f'p{pn}-para{ordinal}',raw_source=paragraph_raw,normalized_source=value,
                         normalization_edits=edits,source_lines=lines,callout=in_callout,italic=is_italic,list_item=is_list,mono=literal)
+                    if not literal and link_rects and ids:
+                        _attach_inline_links(paragraph_raw,value,edits,lines,blocks[-len(ids):],page_words,links,link_rects)
                     item['ids']=ids
                 nodes.append(item)
             rebuilt=' '.join(page_text)+' '+' '.join(c or '' for _,data,_,_ in tables for row in data for c in row)+' '+' '.join(excluded_text)

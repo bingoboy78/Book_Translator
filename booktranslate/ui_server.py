@@ -6,15 +6,17 @@ from flask import Flask,request,jsonify,render_template,send_file,send_from_dire
 from werkzeug.exceptions import HTTPException
 from .ui_queue import TranslationQueue
 from .ui_catalog import catalog,job_view,scoped_job,PHASES
+from .paths import resource_root
 
 WEB=Path(__file__).with_name('web')
 
 
-def create_app(root=None,*,csrf_token=None):
+def create_app(root=None,*,csrf_token=None,output_dir=None):
     root=Path(root or Path(__file__).resolve().parents[1]).resolve()
+    out_dir=Path(output_dir).resolve() if output_dir else (root/'translated').resolve()
     app=Flask(__name__,template_folder=str(WEB),static_folder=str(WEB),static_url_path='/static')
     app.config['MAX_CONTENT_LENGTH']=512*1024*1024
-    csrf=csrf_token or secrets.token_urlsafe(32);queue=TranslationQueue(root)
+    csrf=csrf_token or secrets.token_urlsafe(32);queue=TranslationQueue(root,output_dir=out_dir)
     app.extensions['translator_queue']=queue
 
     @app.before_request
@@ -49,7 +51,9 @@ def create_app(root=None,*,csrf_token=None):
     @app.get('/api/state')
     def state():
         books=catalog(root);by_job={v['id']:v for v in books}
-        for view in books:view['has_log']=legacy_log(view['id']) is not None
+        for view in books:
+            view['has_log']=legacy_log(view['id']) is not None
+            view['stopping']=(root/'jobs'/view['id']/'workflow'/'stop.request').is_file() if view['status']=='running' else False
         tasks=queue.tasks();latest={};latest_source={t['source_hash']:t['id'] for t in tasks}
         for task in tasks:
             if task['job']:latest[task['job']]=task['id']
@@ -59,21 +63,23 @@ def create_app(root=None,*,csrf_token=None):
             jid=Path(task['job']).name if task['job'] else None
             if jid in by_job:
                 view=by_job[jid];view['task_id']=task['id'];view['has_log']=True
+                if view['status']=='running' and queue.is_stopping(task['id']):view['stopping']=True
                 if task['status']=='running' and view['status']=='running':
                     p=json.loads(task['progress'] or '{}')
                     if p.get('phase')=='verify':view.update(phase='verify',stage=PHASES['verify'][0],step=6,done=0,total=1,percent=None)
                 if task['status']=='error' and view['status'] not in ('running','complete','warning','incomplete'):view.update(status='error',error=task['error'])
                 elif task['status']=='queued' and view['status'] not in ('running','complete','warning','incomplete'):view.update(status='queued',stage='Ожидание очереди',step=0)
+                elif task['status']=='cancelled' and view['status'] in ('paused','error'):view['status']='cancelled'
             elif not jid and task['status']!='done':
                 p=json.loads(task['progress'] or '{}');phase=p.get('phase','prepare')
                 books.insert(0,{'id':'task-'+task['id'],'task_id':task['id'],'name':Path(task['source']).stem,
-                    'source':task['source'],'created':task['created'],'status':'error' if task['status']=='error' else task['status'],
+                    'source':task['source'],'created':task['created'],'status':task['status'],
                     'phase':phase,'stage':PHASES.get(phase,('Подготовка',1))[0],'step':PHASES.get(phase,('',1))[1],
                     'done':p.get('done',0),'total':p.get('total',0),'percent':None,'error':task['error'],'has_log':True,
-                    'output':None,'reports':{},'volume':{},'timing':{},'review_units':0,'untranslated_units':0})
+                    'stopping':queue.is_stopping(task['id']),'output':None,'reports':{},'volume':{},'timing':{},'review_units':0,'untranslated_units':0})
         try:
             from .quality import load_glossary
-            glossary_count=len(load_glossary(root/'glossary.example.json'))
+            glossary_count=len(load_glossary(resource_root()/'glossary.example.json'))
         except (OSError,ValueError):glossary_count=None
         books.sort(key=lambda b:({'running':2,'queued':1}.get(b['status'],0),b['created']),reverse=True)
         return jsonify(books=books[:40],pending=len(queue.pending()),glossary_terms=glossary_count)
@@ -105,11 +111,21 @@ def create_app(root=None,*,csrf_token=None):
         if not task:abort(404)
         return submitted(queue.resume(task['job']) if task['job'] else queue.enqueue(task['source']))
 
+    @app.post('/api/books/<key>/stop')
+    def stop_book(key):
+        result=queue.request_stop(key,cancel=False);result['focus_id']=key
+        return jsonify(result)
+
+    @app.post('/api/books/<key>/cancel')
+    def cancel_book(key):
+        result=queue.request_stop(key,cancel=True);result['focus_id']=key
+        return jsonify(result)
+
     def artifact(jid,kind):
         job=scoped_job(root,root/'jobs'/jid);view=job_view(root,job)
         if kind=='book':
             path=Path(view['output']) if view['output'] else None
-            if path is None or not path.is_file() or not path.resolve().is_relative_to(root/'translated'):abort(404)
+            if path is None or not path.is_file() or not path.resolve().is_relative_to(out_dir):abort(404)
             return path
         if kind in ('workflow-report.html','proofread-report.html','review.html'):
             path=job/kind

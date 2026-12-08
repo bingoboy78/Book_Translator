@@ -162,5 +162,70 @@ class UiTests(unittest.TestCase):
         books=client.get('/api/state').get_json()['books']
         self.assertEqual(len(books),1);self.assertEqual(books[0]['status'],'complete')
 
+    def test_queued_and_running_books_support_stop_pause_and_cancel(self):
+        from booktranslate.ui_server import create_app
+        from booktranslate.workflow import workflow
+        from fixtures import make_epub
+        from test_workflow import FakeUnitModel
+        make_epub(self.source)
+        app=create_app(self.root,csrf_token='secret');client=app.test_client();headers={'X-Translator-CSRF':'secret'}
+        queue=app.extensions['translator_queue']
+        # 1. Cancel a queued task before execution
+        started=client.post('/api/start',json={'path':str(self.source)},headers=headers).get_json()
+        self.assertEqual(len(queue.pending()),1)
+        self.assertEqual(client.post(f"/api/books/{started['focus_id']}/cancel").status_code,403)
+        cancelled=client.post(f"/api/books/{started['focus_id']}/cancel",headers=headers).get_json()
+        self.assertEqual(cancelled['status'],'cancelled')
+        self.assertEqual(len(queue.pending()),0)
+        self.assertEqual(client.get('/api/state').get_json()['books'][0]['status'],'cancelled')
+
+        # 2. Cooperative stop during running workflow saves progress as paused and resumes cleanly
+        calls=0;testcase=self
+        class StoppingModel(FakeUnitModel):
+            def translate(self,unit,*args):
+                nonlocal calls
+                calls+=1
+                if calls==1:
+                    task=next(t for t in queue.tasks() if t['status']=='running')
+                    resp=client.post(f"/api/books/task-{task['id']}/stop",headers=headers)
+                    testcase.assertEqual(resp.status_code,200)
+                return super().translate(unit,*args)
+
+        resumed=client.post(f"/api/tasks/{started['id']}/retry",headers=headers).get_json()
+        with patch('booktranslate.workflow.Ollama'),patch('booktranslate.workflow.select_installed_model',return_value='translategemma:12b'),patch('booktranslate.workflow.UnitModel',side_effect=lambda *a,**k:StoppingModel()):
+            self.assertTrue(queue.run_once())
+        task=next(t for t in queue.tasks() if t['id']==resumed['id'])
+        self.assertEqual(task['status'],'paused')
+        jid=Path(task['job']).name
+        self.assertEqual(client.get('/api/state').get_json()['books'][0]['status'],'paused')
+
+        # 3. Cancel paused job, then resume to completion
+        self.assertEqual(client.post(f'/api/books/{jid}/cancel',headers=headers).get_json()['status'],'cancelled')
+        self.assertEqual(client.get('/api/state').get_json()['books'][0]['status'],'cancelled')
+        self.assertEqual(client.post(f'/api/jobs/{jid}/resume',headers=headers).status_code,202)
+        with patch('booktranslate.workflow.UnitModel',side_effect=lambda *a,**k:FakeUnitModel()):
+            self.assertTrue(queue.run_once())
+        books=client.get('/api/state').get_json()['books']
+        self.assertIn(books[0]['status'],('complete','warning'))
+
+    def test_custom_output_dir_separates_books_from_app_data(self):
+        from booktranslate.ui_server import create_app
+        from fixtures import make_epub
+        from test_workflow import FakeUnitModel
+        make_epub(self.source)
+        custom_out=self.root.parent/'documents_out'
+        app=create_app(self.root,csrf_token='secret',output_dir=custom_out);client=app.test_client();headers={'X-Translator-CSRF':'secret'}
+        queue=app.extensions['translator_queue']
+        client.post('/api/start',json={'path':str(self.source)},headers=headers)
+        with patch('booktranslate.workflow.Ollama'),patch('booktranslate.workflow.select_installed_model',return_value='translategemma:12b'),patch('booktranslate.workflow.UnitModel',side_effect=lambda *a,**k:FakeUnitModel()):
+            self.assertTrue(queue.run_once())
+        books=client.get('/api/state').get_json()['books']
+        out_path=Path(books[0]['output'])
+        self.assertTrue(out_path.is_file())
+        self.assertTrue(out_path.resolve().is_relative_to(custom_out.resolve()))
+        resp=client.get(f"/api/jobs/{books[0]['id']}/book")
+        self.assertEqual(resp.status_code,200)
+        resp.close()
+
 
 if __name__=='__main__':unittest.main()

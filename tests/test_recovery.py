@@ -116,6 +116,30 @@ class RecoveryWorkflowTests(unittest.TestCase):
         self.assertEqual((client.calls,client.reviews,client.repairs),(0,0,0))
         self.assertTrue(Path(result['output']).exists())
 
+    def test_non_loss_extra_number_keeps_russian_and_targets_proofread_in_fast_mode(self):
+        epub=self.root/'extra_num.epub'
+        from test_fast_workflow import custom_epub
+        custom_epub(epub,['The system uses no labeled examples.', 'Second clean sentence.'])
+        class AddsZero(FakeUnitModel):
+            def __init__(self):
+                super().__init__();self.proofed=[]
+            def translate(self,unit,*args):
+                self.calls+=1
+                out={}
+                for p in unit['parts']:
+                    out[p['id']]='Система не использует размеченные примеры (0).' if 'labeled' in p['source'] else 'Второе чистое предложение.'
+                return out,[]
+            def repair(self,unit,profile,terms,*args,**kwargs):
+                self.repairs+=1
+                return {p['id']:'Система не использует размеченные примеры (0).' for p in unit['parts']},[]
+            def proofread(self,unit,texts,*args):
+                self.proofed.append(unit['id'])
+                return {p['id']:'Система не использует размеченные примеры.' if 'labeled' in p['source'] else texts[p['id']] for p in unit['parts']},[]
+        client=AddsZero()
+        res=workflow.workflow(epub,self.root/'jobs',self.root/'out',client=client,mode='fast')
+        self.assertEqual(res['untranslated_units'],0)
+        self.assertEqual(len(client.proofed),1)
+
 
 class NativeRecoveryTests(unittest.TestCase):
     def test_signed_values_are_protected_and_sign_loss_is_detected(self):
@@ -145,7 +169,7 @@ class NativeRecoveryTests(unittest.TestCase):
             model.translate({'id':'u','parts':[{'id':'a','source':'Revenue rose.'}],'context':''},{},[])
 
     def test_native_repair_protects_numbers_urls_references_and_preserves_ids(self):
-        model=UnitModel(Config(num_predict=4096));calls=[]
+        model=UnitModel(Config(num_ctx=8192,num_predict=4096));calls=[]
         def translate(source,context,terms,**kwargs):
             calls.append(source)
             return 'Выручка '+source.replace('Revenue','').strip(),{'done_reason':'stop'}
@@ -176,6 +200,41 @@ class NativeRecoveryTests(unittest.TestCase):
         self.assertGreater(len(seen),2)
         self.assertEqual(''.join(seen),'It is useful. '+('Long sentence here. '*30))
         self.assertTrue(texts['a'] and texts['b'])
+
+    def test_repair_falls_back_to_plain_when_numeric_placeholders_fail(self):
+        model=UnitModel(Config())
+        calls=[]
+        def translate(source,*args,**kwargs):
+            calls.append(source)
+            if 'ZXQ' in source:
+                return 'Выручка выросла.',{}
+            return 'Выручка выросла на 25% и детали на '+source.split('at ')[-1],{}
+        model.ollama.translate=translate
+        unit={'id':'u','parts':[{'id':'a','source':'Revenue rose by 25% and details at hi@example.com.'}],'context':''}
+        texts,_=model.repair(unit,{},[],['numbers_changed'])
+        self.assertEqual(len(calls),2)
+        self.assertIn('25%',texts['a'])
+        self.assertIn('hi@example.com',texts['a'])
+
+    def test_zwsp_urls_single_letter_and_split_ipa_are_protected(self):
+        from booktranslate.units import model_parts,unexpected_markup,validate_result
+        for raw in (
+            'https:/\u200b/\u200btheconversation.\u200bcom/\u200bchinas-social-credit-system',
+            'www.\u200bjohnkay.\u200bcom',
+        ):
+            unit={'id':'u1','parts':[{'id':'a','source':raw}]}
+            self.assertEqual(model_parts(unit),[])
+            texts,_=UnitModel(Config())._generate(unit,{},[])
+            self.assertEqual(texts['a'],raw)
+        ipa_unit={'id':'u2','parts':[{'id':'a','source':'/r'},{'id':'b','source':'əˈ'},{'id':'c','source':'zily'},{'id':'d','source':'ə'},{'id':'e','source':'ns/'}]}
+        self.assertEqual(model_parts(ipa_unit),[])
+        texts,_=validate_result(ipa_unit,{'parts':[],'issues':[]})
+        self.assertEqual(texts['a'],'/r')
+        index_letter={'id':'u3','parts':[{'id':'a','source':'U'}]}
+        self.assertEqual(model_parts(index_letter),[])
+        self.assertEqual(model_parts({'id':'u4','parts':[{'id':'a','source':'I'},{'id':'b','source':' want to read.'}]})[0]['source'],'I')
+        self.assertFalse(unexpected_markup('<p><b>Title</b></p><p>Text','<p><b>Заголовок</b></p><p>Текст</p>'))
+        self.assertTrue(unexpected_markup('<p>Text','<p>Текст</p><script>x</script>'))
 
 
 if __name__=='__main__':unittest.main()

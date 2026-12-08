@@ -17,19 +17,22 @@ def setup(s):
 
 def check_final_candidate(unit,texts,terms,oldflags):
     from .workflow import check_candidate,flags_for
-    from .units import model_parts
+    from .units import model_parts,active_dropcap
     check_candidate(unit,texts)
+    flags=flags_for(unit,texts,terms)
+    rescue_untranslated='untranslated_source' in oldflags and not (set(flags)&{'empty','links_changed','reference_markers_changed','editor_comment','no_russian','mostly_english','repeated_sentence'})
+    hard_check=HARD-({'numbers_changed'} if rescue_untranslated else set())
     for part in model_parts(unit):
         text=texts[part['id']]
-        if unit.get('dropcap') and part['id']==unit['dropcap'][0]:text+=texts[unit['dropcap'][1]]
-        if set(assess(part['source'],text))&HARD:raise ValueError('Нарушены числа, ссылки или содержание слота: '+part['id'])
-    flags=flags_for(unit,texts,terms)
+        if active_dropcap(unit) and part['id']==unit['dropcap'][0]:text+=texts[unit['dropcap'][1]]
+        if set(assess(part['source'],text))&hard_check:raise ValueError('Нарушены числа, ссылки или содержание слота: '+part['id'])
     risk={'too_short','too_long','mostly_english','no_russian','repeated_fragment'}
-    if set(flags)&HARD or (set(flags)&risk)-(set(oldflags)&risk):raise ValueError('Финальная правка нарушает проверку содержания: '+', '.join(flags))
+    allowed_risk=set(risk) if 'untranslated_source' in oldflags else (set(oldflags)&risk)
+    if set(flags)&hard_check or (set(flags)&risk)-allowed_risk:raise ValueError('Финальная правка нарушает проверку содержания: '+', '.join(flags))
     return flags
 
 
-def run_final_review(s,client,profile,progress=None,timing=None,limit=None,*,only_units=None):
+def run_final_review(s,client,profile,progress=None,timing=None,limit=None,*,only_units=None,stop_requested=None):
     from .workflow import check_candidate,flags_for,texts_hash,save_unit,event
     setup(s)
     records=s.db.execute('SELECT * FROM workflow_units ORDER BY id').fetchall()
@@ -49,7 +52,7 @@ def run_final_review(s,client,profile,progress=None,timing=None,limit=None,*,onl
         if checkpoint:
             if checkpoint['output_hash']!=digest:raise ValueError('Текст изменён после контрольной точки финальной вычитки: '+unit['id'])
             if checkpoint['state'] in ('done','warning'):continue
-        if limit is not None and completed>=limit:return False
+        if (limit is not None and completed>=limit) or (stop_requested and stop_requested()):return False
         if progress:progress('proofread',selected_index,selected_total,unit['location'])
         neighbours={}
         for label,n in (('before',index-2),('after',index)):
@@ -59,17 +62,21 @@ def run_final_review(s,client,profile,progress=None,timing=None,limit=None,*,onl
                     'translation':' '.join(rows[p['id']]['translation'] or '' for p in neighbour['parts'])[:1600]}
         unit['neighbouring_context']=neighbours
         terms=relevant_terms(' '.join(p['source'] for p in unit['parts']),unit['context'],s.config.glossary)
-        oldflags=flags_for(unit,texts,terms);oldissues=json.loads(record['issues'])
+        oldissues=json.loads(record['issues'])
+        oldflags=flags_for(unit,texts,terms)
+        if 'source_preserved_untranslated' in oldissues or 'untranslated_source' in json.loads(record['flags']):
+            oldflags=sorted(set(oldflags+['untranslated_source']))
         initial=checkpoint['input_hash'] if checkpoint else digest
         changed=bool(checkpoint and checkpoint['changed'])
         start=checkpoint['attempts']+1 if checkpoint else 1
         for attempt in range(start,3):
             candidate=None
             try:
+                from .units import model_parts
                 candidate,notes=client.proofread(unit,texts,profile,terms)
                 flags=check_final_candidate(unit,candidate,terms,oldflags)
                 if not isinstance(notes,list) or not all(isinstance(n,str) for n in notes):raise ValueError('Invalid final review issues')
-                if 'source_preserved_untranslated' in oldissues and (candidate==texts or set(flags)&{'mostly_english','no_russian'}):
+                if model_parts(unit) and 'source_preserved_untranslated' in oldissues and (candidate==texts or set(flags)&{'mostly_english','no_russian'}):
                     raise ValueError('Исходный резерв остался непереведённым')
             except (ValueError,TranslationError) as error:
                 notes=['final_review_failed: '+str(error)[:500]]

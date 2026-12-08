@@ -6,11 +6,12 @@ import zipfile
 import hashlib
 import pymupdf
 from .epub import parse_xml,local
-from .export import validate_coverage, combined
+from .export import validate_coverage, combined, sanitize_pdf_text, safe_url
 from .store import Store
 from .model import sha256
-from .pdf_text_check import normalized_text,TableTextCheck
+from .pdf_text_check import normalized_text,TableTextCheck,footnote_cutoff_y
 from .pdf_structure import presentation,publication_images,LAYOUT_KEYWORD,navigation_title,image_pixmap
+from .units import strip_inline_links
 
 
 def verify_output(job,path,*,allow_reader_metadata=False):
@@ -26,13 +27,14 @@ def verify_output(job,path,*,allow_reader_metadata=False):
             for n in doc['nodes']:groups.setdefault(n['member'],[]).append(n)
             with zipfile.ZipFile(s.job/'source.epub') as original,zipfile.ZipFile(path) as output:
                 reader_metadata={'META-INF/calibre_bookmarks.txt'} if allow_reader_metadata else set()
-                original_names=[n for n in original.namelist() if n not in reader_metadata]
+                original_names=list(dict.fromkeys(n for n in original.namelist() if n not in reader_metadata))
                 output_names=[n for n in output.namelist() if n not in reader_metadata]
+                if len(output_names)!=len(set(output_names)):raise ValueError('Duplicate EPUB entries in output')
                 if output.testzip() or Counter(original_names)!=Counter(output_names):raise ValueError('EPUB resources lost or corrupted')
                 if allow_reader_metadata:result['reader_metadata_present']=bool(set(output.namelist())&reader_metadata)
                 if output.namelist()[0]!='mimetype' or output.getinfo('mimetype').compress_type!=0:raise ValueError('Invalid EPUB mimetype order')
                 untouched=0;slots=0
-                for name in original.namelist():
+                for name in original_names:
                     if name in reader_metadata:continue
                     a=original.read(name);b=output.read(name)
                     if name not in groups and name!=doc['opf']:
@@ -68,9 +70,11 @@ def verify_output(job,path,*,allow_reader_metadata=False):
                 # Exclude that footer so a paragraph split across pages remains
                 # contiguous; all expected body words/numbers are still required.
                 text=norm(''.join(p.get_text(clip=pymupdf.Rect(0,0,p.rect.width,p.rect.height-38)) for p in output))
+                body_text=norm(''.join(p.get_text(clip=pymupdf.Rect(0,0,p.rect.width,footnote_cutoff_y(p))) for p in output))
                 formulas=[n for n in layout['nodes'] if n['kind']=='formula']
                 formula_ids={bid for n in formulas for bid in n['ids']}
-                missing=[bid for bid,r in rows.items() if bid not in formula_ids and norm(r['translation']) not in text]
+                footnote_ids={bid for n in layout['nodes'] if n.get('footnote') for bid in n.get('ids',())}
+                missing=[bid for bid,r in rows.items() if bid not in formula_ids and norm(strip_inline_links(r['translation'])) not in text and (bid in footnote_ids or norm(strip_inline_links(r['translation'])) not in body_text)]
                 if missing:
                     cells={}
                     for node in layout['nodes']:
@@ -94,9 +98,9 @@ def verify_output(job,path,*,allow_reader_metadata=False):
                         for hc_idx,h_ids in enumerate(table['cells'][0]):
                             hs=int(h_spans[hc_idx]) if hc_idx<len(h_spans) else 1
                             if h_pos<=col<h_pos+hs:
-                                header=combined(h_ids,rows);break
+                                header=strip_inline_links(combined(h_ids,rows));break
                             h_pos+=max(1,hs)
-                        if not table_text.contains(rows[bid]['translation'],count,col,header,col_ratios=ratios,col_span=span):
+                        if not table_text.contains(strip_inline_links(rows[bid]['translation']),count,col,header,col_ratios=ratios,col_span=span):
                             unresolved.append(bid)
                     missing=unresolved
                 if missing:raise ValueError('PDF text missing: '+', '.join(missing[:10]))
@@ -124,10 +128,14 @@ def verify_output(job,path,*,allow_reader_metadata=False):
                 # ReportLab's markup parser removes boundary whitespace. Keep
                 # every actual URI character, including path/query/fragment.
                 uri=lambda value:value.strip(' \t\r\n')
-                expected_urls={uri(link['uri']) for page in doc['pages'] for link in page['links'] if link['kind']=='uri'}
+                expected_urls={uri(link['uri']) for page in doc['pages'] for link in page['links'] if link['kind']=='uri' and safe_url(uri(link['uri']))}
                 actual_urls={uri(link.get('uri') or '') for link in links if link['kind']==pymupdf.LINK_URI}
                 if not expected_urls.issubset(actual_urls):raise ValueError('PDF output link missing')
-                needed_gotos=len(doc.get('outlines',[]))+sum(link['kind']=='page' and link['page'] in doc['selected_pages'] for p in doc['pages'] for link in p['links'])
+                if reader:
+                    page_pairs={(p['page'],link['page']) for p in doc['pages'] for link in p['links'] if link['kind']=='page' and link['page'] in doc['selected_pages']}
+                    needed_gotos=len(doc.get('outlines',[]))+len(page_pairs)
+                else:
+                    needed_gotos=len(doc.get('outlines',[]))+sum(link['kind']=='page' and link['page'] in doc['selected_pages'] for p in doc['pages'] for link in p['links'])
                 gotos=[link for link in links if
                        (link['kind']==pymupdf.LINK_GOTO and isinstance(link.get('page'),int) and 0<=link['page']<len(output)) or
                        (link['kind']==pymupdf.LINK_NAMED and str(link.get('page','')).isdigit() and 1<=int(link['page'])<=len(output))]
@@ -138,8 +146,9 @@ def verify_output(job,path,*,allow_reader_metadata=False):
                     for n in layout['nodes']:
                         if n['kind']=='heading' and n.get('toc_include',True):
                             level=min(n.get('heading_level',2)-1,previous+1);previous=level
-                            wanted.append((level+1,n.get('toc_title',navigation_title(combined(n['ids'],rows)))))
-                    if Counter(wanted)!=Counter((entry[0],entry[1]) for entry in toc):raise ValueError('PDF chapter navigation missing or changed')
+                            title=' '.join(sanitize_pdf_text(strip_inline_links(n.get('toc_title',navigation_title(combined(n['ids'],rows))))).split())
+                            wanted.append((level+1,title))
+                    if Counter(wanted)!=Counter((entry[0],' '.join(entry[1].split())) for entry in toc):raise ValueError('PDF chapter navigation missing or changed')
                     result.update(layout_version=2,verified_headings=len(wanted),
                                   figures_omitted_by_request=omit_figures,
                                   omitted_page_snapshots=sum(n['kind']=='image' for n in doc['nodes'])-len(publication_images(doc)))

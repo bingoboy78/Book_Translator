@@ -11,7 +11,7 @@ SCHEMA_VERSION = 2
 class Config:
     model: str = 'translategemma:12b'
     base_url: str = 'http://127.0.0.1:11434'
-    num_ctx: int = 8192
+    num_ctx: int = 4096
     num_predict: int = 2048
     max_chars: int = 900
     temperature: float = 0.0
@@ -20,6 +20,7 @@ class Config:
     source_lang: str = 'en'
     ocr: bool = False
     ocr_language: str = 'eng'
+    preserve_visual_blocks: bool = False
     glossary: list = field(default_factory=list)
 
     def __post_init__(self):

@@ -7,3 +7,10 @@ translated/
 logs/
 ui-data/
 benchmark/
+build/
+dist/
+_legacy_archive/
+experiment_v3/
+*.pdf
+*.epub
+=

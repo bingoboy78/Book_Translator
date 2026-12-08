@@ -12,9 +12,10 @@ import time
 from .model import Config, atomic_json, sha256
 from .store import Store, JobLock, now
 from .pipeline import prepare
-from .quality import assess, relevant_terms, load_glossary,repeated_fragments,split_flags
+from .quality import assess, relevant_terms, load_glossary,repeated_fragments,split_flags,numbers
 from .translation import Ollama, select_installed_model, TranslationError
-from .units import UnitModel, make_units
+from .units import UnitModel, make_units, unexpected_markup, immutable_text, active_dropcap
+from .urls import without_urls
 from .epub import parse_xml,local
 import zipfile
 from .export import export_job, write_report
@@ -22,6 +23,7 @@ from .integrity import verify_output
 from .recovery import HARD
 from .metrics import TimingSession,timing_summary,volume_summary,summary_lines
 from .documents import EXTRACTION_REVISION
+from .paths import resource_root
 
 VERSION=1
 FAST_VERSION=2
@@ -67,7 +69,7 @@ def flags_for(unit,texts,terms):
     source=' '.join(p['source'] for p in unit['parts'])
     target=' '.join(texts[p['id']] for p in unit['parts'])
     # Decorative dropcap halves are concatenated, not separated by a space.
-    if unit.get('dropcap'):
+    if active_dropcap(unit):
         first,second=unit['dropcap'];target=target.replace(texts[first]+' '+texts[second],texts[first]+texts[second],1)
     flags=assess(source,target,terms)
     if repeated_fragments(unit['parts'],texts):flags=sorted(set(flags+['repeated_fragment']))
@@ -77,10 +79,11 @@ def flags_for(unit,texts,terms):
 def check_candidate(unit,texts):
     ids=[p['id'] for p in unit['parts']]
     if not isinstance(texts,dict) or set(texts)!=set(ids):raise ValueError('Candidate ID coverage mismatch')
-    if any(not isinstance(t,str) or not t.strip() or re.search(r'<\s*/?\s*\w+[^>]*>',t) for t in texts.values()):
+    sources={p['id']:p['source'] for p in unit['parts']}
+    if any(not isinstance(t,str) or not t.strip() or unexpected_markup(sources[pid],t) for pid,t in texts.items()):
         raise ValueError('Empty candidate or markup rejected')
     for p in unit['parts']:
-        if re.fullmatch(r'[\d\W]+|https?://\S+',p['source']):
+        if immutable_text(p['source']):
             if texts[p['id']]!=p['source']:raise ValueError('Immutable reference or URL changed')
 
 
@@ -99,12 +102,12 @@ def book_profile(s):
 def _cache_key(unit,terms):
     if unit.get('dropcap') or sum(len(p['source']) for p in unit['parts'])>160:
         return None
-    if all(not re.search('[A-Za-z\u0590-\u05ff]',p['source']) or re.fullmatch(r'https?://\S+',p['source']) for p in unit['parts']):
+    if all(not re.search('[A-Za-z\u0590-\u05ff]',p['source']) or immutable_text(p['source']) for p in unit['parts']):
         return None
     return (tuple(p['source'] for p in unit['parts']),tuple((e['source'],e['target']) for e in terms))
 
 
-def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max_units=None,prepare_only=False,*,mode='full'):
+def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max_units=None,prepare_only=False,*,mode='full',stop_requested=None):
     if mode not in ('full','fast'):raise ValueError('Unsupported workflow mode: '+str(mode))
     target_version=FAST_VERSION if mode=='fast' else VERSION
     preparation_started=time.perf_counter()
@@ -113,7 +116,7 @@ def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max
     jobs_root=Path(jobs_root or ROOT/'jobs').resolve();jobs_root.mkdir(parents=True,exist_ok=True)
     output_dir=Path(output_dir or ROOT/'translated').resolve()
     digest=sha256(source)
-    glossary=load_glossary(ROOT/'glossary.example.json')
+    glossary=load_glossary(resource_root()/'glossary.example.json')
     # A root-level lock makes repeat drops race-free, including job preparation.
     with JobLock(jobs_root):
         for path in sorted(jobs_root.glob('auto-*')):
@@ -129,7 +132,8 @@ def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max
                 job=path;break
         else:
             model=select_installed_model(Ollama(Config(timeout=10,retries=1)).models()) if client is None else getattr(client,'config',Config()).model
-            config=Config(model=model,num_predict=4096,glossary=glossary,ocr=source.suffix.lower()=='.pdf')
+            config=Config(model=model,num_ctx=4096,num_predict=2048,glossary=glossary,ocr=source.suffix.lower()=='.pdf',
+                          preserve_visual_blocks=source.suffix.lower()=='.pdf')
             job=jobs_root/('auto-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8])
             prepare(source,job,config)
             with Store.open(job) as s:
@@ -149,7 +153,11 @@ def workflow(source,jobs_root=None,output_dir=None,client=None,progress=None,max
         with Store.open(job) as s:
             check_source_coverage(s.meta('document'))
             return {'job':str(job),'state':'prepared','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
-    return resume_workflow(job,client,progress,max_units)
+    if stop_requested and stop_requested():
+        with Store.open(job) as s:
+            write_report(job)
+            return {'job':str(job),'state':'paused','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
+    return resume_workflow(job,client,progress,max_units,stop_requested=stop_requested)
 
 
 def save_unit(s,unit,texts,flags,issues,phase,pass_number=0,generation_details=None,recovery=None,final_checkpoint=None):
@@ -252,7 +260,7 @@ def repair_unit(s,record,client,profile,terms,progress,index,total,finish=False)
     record=s.db.execute('SELECT * FROM workflow_units WHERE id=?',(unit['id'],)).fetchone()
     flags=json.loads(record['flags']);issues=json.loads(record['issues'])
     queue=s.db.execute('SELECT * FROM workflow_recovery WHERE unit_id=?',(unit['id'],)).fetchone()
-    if not record['translated'] or set(flags)&HARD:
+    if not record['translated'] or (set(flags)&HARD and not _keep_russian_over_source(s,unit,flags)):
         # Never publish known omissions/changed values as a successful Russian
         # translation. Preserve source explicitly; report it as untranslated.
         texts={p['id']:p['source'] for p in unit['parts']}
@@ -268,7 +276,11 @@ def repair_unit(s,record,client,profile,terms,progress,index,total,finish=False)
                                ('exhausted' if blocking else 'finished',unit['id']))
 
 
-def resume_workflow(job,client=None,progress=None,max_units=None):
+def _stop_flag(lockdir,stop_requested):
+    return bool((stop_requested and stop_requested()) or (lockdir/'stop.request').is_file())
+
+
+def resume_workflow(job,client=None,progress=None,max_units=None,*,stop_requested=None):
     job=Path(job).resolve()
     if max_units is not None and max_units<1:raise ValueError('max_units must be positive')
     lockdir=job/'workflow'
@@ -280,6 +292,8 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
         try:
             with JobLock(job),Store.open(job) as s,TimingSession(job,enabled=s.meta('workflow').get('phase')!='complete') as timing:
                 s.validate();w=s.meta('workflow')
+                if w.pop('cancelled',None):
+                    with s.db:s.set_meta('workflow',w)
                 check_source_coverage(s.meta('document'))
                 if w['version'] not in SUPPORTED_VERSIONS:raise ValueError('Unsupported workflow version')
                 fast_mode=(w['version']==FAST_VERSION)
@@ -334,7 +348,7 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                         if key and key not in translation_cache:
                             translation_cache[key]=([rowmap[p['id']]['translation'] for p in u['parts']],rec_flags)
                 if w.get('final_only') or w.get('phase')=='proofread':
-                    return finish_final(job,s,client,brief,progress,timing,max_units)
+                    return finish_final(job,s,client,brief,progress,timing,max_units,stop_requested=stop_requested,lockdir=lockdir)
                 for phase in ('translate','review'):
                     w['phase']=phase
                     with s.db:s.set_meta('workflow',w)
@@ -349,7 +363,8 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                         if phase=='translate' and record['translated']:continue
                         if phase=='translate' and s.db.execute('SELECT 1 FROM workflow_recovery WHERE unit_id=?',(record['id'],)).fetchone():continue
                         if phase=='review' and record['review_pass']>=2:continue
-                        if max_units is not None and completed>=max_units:
+                        if (max_units is not None and completed>=max_units) or _stop_flag(lockdir,stop_requested):
+                            (lockdir/'stop.request').unlink(missing_ok=True)
                             timing.finish('paused')
                             write_report(job);return {'job':str(job),'state':'paused','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
                         unit=json.loads(record['payload'])
@@ -403,7 +418,10 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                             for passno in range(start,3):
                                 candidate=None
                                 try:
-                                    candidate,issues=client.review(unit,texts,brief,terms)
+                                    if 'untranslated_source' in oldflags or 'source_preserved_untranslated' in oldissues:
+                                        candidate,issues=client.translate(unit,brief,terms)
+                                    else:
+                                        candidate,issues=client.review(unit,texts,brief,terms)
                                     check_candidate(unit,candidate);flags=flags_for(unit,candidate,terms)
                                     if not (set(flags)&HARD).issubset(set(oldflags)&HARD) or len(flags)>len(oldflags):
                                         raise ValueError('Исправление добавляет новые замечания')
@@ -437,7 +455,8 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                 for index,record in enumerate(pending,1):
                     checkpoint=s.db.execute('SELECT state FROM workflow_recovery WHERE unit_id=?',(record['id'],)).fetchone()
                     if checkpoint and checkpoint['state'] in ('finished','exhausted'):continue
-                    if max_units is not None and completed>=max_units:
+                    if (max_units is not None and completed>=max_units) or _stop_flag(lockdir,stop_requested):
+                        (lockdir/'stop.request').unlink(missing_ok=True)
                         timing.finish('paused')
                         write_report(job);return {'job':str(job),'state':'paused','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
                     unit=json.loads(record['payload'])
@@ -446,7 +465,7 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
                     completed+=1
                     timing.checkpoint()
                 refresh_checks(s)
-                return finish_final(job,s,client,brief,progress,timing,None if max_units is None else max_units-completed)
+                return finish_final(job,s,client,brief,progress,timing,None if max_units is None else max_units-completed,stop_requested=stop_requested,lockdir=lockdir)
         except BaseException as exc:
             with Store.open(job) as s:
                 w=s.meta('workflow')
@@ -458,18 +477,57 @@ def resume_workflow(job,client=None,progress=None,max_units=None):
             raise
 
 
-def finish_final(job,s,client,brief,progress,timing,limit):
-    if s.meta('workflow').get('final_review_enabled'):
+def _keep_russian_over_source(s,unit,flags):
+    """Avoid discarding a valid Russian translation for non-loss numeric discrepancies."""
+    if not set(flags)&HARD:return False
+    if set(flags)-{'numbers_changed','too_short','too_long','glossary_omitted_on_plain_recovery'} - {f for f in flags if f.startswith('glossary:')}:
+        return False
+    rows=s.rows_for([p['id'] for p in unit['parts']])
+    src=' '.join(without_urls(p['source']) for p in unit['parts'])
+    tr=' '.join(without_urls(rows[p['id']]['translation'] or '') for p in unit['parts'])
+    if not re.search(r'[А-Яа-яЁё]',tr):return False
+    en=numbers(src,'en');ru=numbers(tr,'ru')
+    if not (en-ru):return True
+    from decimal import Decimal
+    covered=set(ru)
+    for m in re.finditer(r'\b(1[0-1]|[1-9])(?::([0-5]\d))?\s*p\.?\s*m\.?(?!\w)',src,re.I):
+        h=int(m.group(1))
+        if (Decimal(h+12),'') in ru:covered.add((Decimal(h),''))
+    for m in re.finditer(r"(?<!\w)[’'](\d{2})\b",src):
+        yy=int(m.group(1))
+        if (Decimal(1900+yy),'') in ru or (Decimal(2000+yy),'') in ru:covered.add((Decimal(yy),''))
+    for m in re.finditer(r'(?<!\w)[$€£¥₪]?\s*(\d+(?:\.\d+)?)\s*([KkMm])\b',src):
+        base=Decimal(m.group(1));mul=1000 if m.group(2).lower()=='k' else 1000000
+        if (base*mul,'') in ru:covered.add((base,''))
+    if re.search(r'\b1\s*:\s*1s?\b',src,re.I) and re.search(r'(?i)(?:индивидуальн|личн\w+\s+встреч|тет-а-тет|один\s+на\s+один)',tr):
+        covered.add((Decimal(1),''))
+    return all(k in covered for k in en)
+
+
+def finish_final(job,s,client,brief,progress,timing,limit,*,stop_requested=None,lockdir=None):
+    w=s.meta('workflow')
+    full_final=bool(w.get('final_review_enabled'))
+    trouble_ids=None
+    if not full_final:
+        trouble_ids={r['id'] for r in s.db.execute('SELECT id,translated,flags FROM workflow_units')
+                     if not r['translated'] or set(json.loads(r['flags']))&(HARD|{'untranslated_source'})}
+    if full_final or trouble_ids:
         from .proofread import run_final_review,write_proofread_report
-        w=s.meta('workflow');w['phase']='proofread'
+        w['phase']='proofread'
         with s.db:s.set_meta('workflow',w)
         timing.switch('proofread')
-        done=run_final_review(s,client,brief,progress,timing,limit)
+        check_stop=(lambda:_stop_flag(lockdir,stop_requested)) if lockdir else stop_requested
+        done=run_final_review(s,client,brief,progress,timing,limit,only_units=trouble_ids,stop_requested=check_stop)
         write_proofread_report(job)
         if not done:
+            if lockdir:(lockdir/'stop.request').unlink(missing_ok=True)
             timing.finish('paused');write_report(job)
             return {'job':str(job),'state':'paused','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
         refresh_checks(s)
+    if _stop_flag(lockdir,stop_requested) if lockdir else (stop_requested and stop_requested()):
+        if lockdir:(lockdir/'stop.request').unlink(missing_ok=True)
+        timing.finish('paused');write_report(job)
+        return {'job':str(job),'state':'paused','output':None,'timing':timing_summary(job),'volume':volume_summary(s)}
     timing.switch('verify')
     return publish(job,progress,locked=True,timing=timing)
 
