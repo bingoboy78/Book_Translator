@@ -86,7 +86,11 @@ class Ollama:
                 u.username or u.password or u.path not in ('','/') or u.query or u.fragment):
             raise ValueError('Only a local HTTP Ollama address is allowed')
         self.url=address.rstrip('/')
-        self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        opener=urllib.request.OpenerDirector()
+        for h in (urllib.request.ProxyHandler({}),urllib.request.HTTPHandler(),
+                  NoRedirect(),urllib.request.HTTPDefaultErrorHandler(),urllib.request.HTTPErrorProcessor()):
+            opener.add_handler(h)
+        self.opener=opener
 
     def request(self,path,payload=None):
         body=json.dumps(payload).encode('utf8') if payload is not None else None

@@ -1,7 +1,7 @@
 """Durable UI queue. Existing CLI workers and the PDF continuation keep priority."""
 from contextlib import closing
 from pathlib import Path
-import json,sqlite3,threading,uuid
+import json,sqlite3,threading,traceback,uuid
 from .model import sha256
 from .store import now
 from .ui_catalog import external_busy,scoped_job,job_view,catalog
@@ -163,7 +163,7 @@ class TranslationQueue:
                 self.log(task,'Обработка завершена. '+json.dumps(result,ensure_ascii=False))
         except Exception as error:
             self._clear_stop(task['id'])
-            self.update(task['id'],status='error',error=str(error));self.log(task,'Ошибка: '+str(error))
+            self.update(task['id'],status='error',error=str(error));self.log(task,'Ошибка: '+str(error)+'\n'+traceback.format_exc())
         return True
 
     def log(self,task,message):
